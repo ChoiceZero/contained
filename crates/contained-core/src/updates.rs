@@ -1,0 +1,1258 @@
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use flate2::read::GzDecoder;
+use reqwest::blocking::Client;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Error, Result};
+use crate::model::{
+    AppManifest, AssetChoice, ReleasePreview, UpdateCheck, UpdateProgress, UpdateSource,
+    UpdateStage,
+};
+use crate::storage::{friendly_name, list_executables};
+use crate::util::{
+    copy_path, list_files, make_executable, normalize_rel_path, now_rfc3339, read_json,
+    remove_path, sanitize_file_name, short_id, write_json,
+};
+
+const USER_AGENT: &str = "Contained/0.1 (+https://github.com/ChoiceZero/contained)";
+pub(crate) const STAGING: &str = ".contained-staging";
+const BACKUP: &str = ".contained-backup-";
+const SHIPPED: &str = ".contained/files.json";
+const NO_ASSET: &str =
+    "The latest release has no download for this system. Pick a file or set a file filter.";
+const CHECKSUM_ASSET_NAMES: &[&str] = &[
+    "sha256sums.txt",
+    "sha256sums",
+    "sha256sum.txt",
+    "sha256.txt",
+    "checksums.txt",
+    "checksum.txt",
+];
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestRelease {
+    version: String,
+    url: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    asset_name: Option<String>,
+    #[serde(default)]
+    release_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub url: String,
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+    pub checksum_url: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedRelease {
+    pub latest_version: String,
+    pub prerelease: bool,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    pub release_url: Option<String>,
+    pub asset: Option<ReleaseAsset>,
+    pub choices: Vec<AssetChoice>,
+}
+
+/// Extracts the numeric core (ignoring trailing zeroes) and an optional prerelease tag.
+fn version_parts(raw: &str) -> (Vec<u64>, Option<String>) {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let start = trimmed
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    let rest = &trimmed[start..];
+    let core_len = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    let (core, tail) = rest.split_at(core_len);
+    let mut nums: Vec<u64> = core
+        .split('.')
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse::<u64>().unwrap_or(0))
+        .collect();
+    while nums.len() > 1 && nums.last() == Some(&0) {
+        nums.pop();
+    }
+    if nums.is_empty() {
+        nums.push(0);
+    }
+    let tail = tail
+        .split('+')
+        .next()
+        .unwrap_or("")
+        .trim_matches(['-', '_', '.', ' ']);
+    let pre = if tail.is_empty() {
+        None
+    } else {
+        Some(tail.to_lowercase())
+    };
+    (nums, pre)
+}
+
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    let (nums_a, pre_a) = version_parts(a);
+    let (nums_b, pre_b) = version_parts(b);
+    match nums_a.cmp(&nums_b) {
+        Ordering::Equal => match (pre_a, pre_b) {
+            (None, None) => Ordering::Equal,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(_), None) => Ordering::Less,
+            (Some(x), Some(y)) => x.cmp(&y),
+        },
+        other => other,
+    }
+}
+
+pub fn is_newer(latest: &str, current: &str) -> bool {
+    compare_versions(latest, current) == Ordering::Greater
+}
+
+pub fn clean_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        stripped.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Accepts `owner/repo`, full GitHub URLs and URLs with extra path segments.
+pub fn parse_github_repo(input: &str) -> Option<String> {
+    let mut text = input.trim();
+    for prefix in [
+        "https://github.com/",
+        "http://github.com/",
+        "https://www.github.com/",
+        "http://www.github.com/",
+        "github.com/",
+    ] {
+        if text.to_lowercase().starts_with(prefix) {
+            text = &text[prefix.len()..];
+            break;
+        }
+    }
+    let text = text.trim_matches('/');
+    let mut parts = text.split('/').filter(|p| !p.is_empty());
+    let owner = parts.next()?;
+    let repo = parts.next()?.trim_end_matches(".git");
+    let valid = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if valid(owner) && valid(repo) {
+        Some(format!("{owner}/{repo}"))
+    } else {
+        None
+    }
+}
+
+/// Downloads end up being executed, so plain HTTP is only accepted from this machine.
+fn require_secure(url: &str) -> Result<()> {
+    let local = ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
+        url.strip_prefix(host)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    });
+    if url.starts_with("https://") || local {
+        Ok(())
+    } else {
+        Err(Error::msg("The URL must start with https://"))
+    }
+}
+
+pub fn normalize_update_source(source: UpdateSource) -> Result<UpdateSource> {
+    match source {
+        UpdateSource::Github {
+            repo,
+            asset,
+            prerelease,
+        } => {
+            let repo = parse_github_repo(&repo).ok_or_else(|| {
+                Error::msg("Update source must be a GitHub repo like 'owner/repo' or a GitHub URL")
+            })?;
+            let asset = asset.and_then(|a| {
+                let trimmed = a.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                }
+            });
+            Ok(UpdateSource::Github {
+                repo,
+                asset,
+                prerelease,
+            })
+        }
+        UpdateSource::Manifest { url } => {
+            let url = url.trim().to_string();
+            require_secure(&url)?;
+            Ok(UpdateSource::Manifest { url })
+        }
+    }
+}
+
+fn is_checksum_asset(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    CHECKSUM_ASSET_NAMES.iter().any(|c| {
+        lower == *c || lower.ends_with(&format!("-{c}")) || lower.ends_with(&format!("_{c}"))
+    })
+}
+
+fn is_disqualified_asset(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    [
+        "sha256",
+        "sha512",
+        "checksum",
+        "md5",
+        ".sig",
+        ".asc",
+        ".sbom",
+        "sbom",
+        "source code",
+        "symbols",
+        ".pdb",
+        ".debug",
+        ".dSYM",
+        ".vsix",
+        "blockmap",
+    ]
+    .iter()
+    .any(|token| lower.contains(&token.to_lowercase()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AssetKind {
+    Zip,
+    TarGz,
+    TarXz,
+    Tar,
+    RawAppImage,
+    RawExe,
+    Other,
+}
+
+fn asset_kind(name: &str) -> AssetKind {
+    let lower = name.to_lowercase();
+    if lower.ends_with(".zip") {
+        AssetKind::Zip
+    } else if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        AssetKind::TarGz
+    } else if lower.ends_with(".tar.xz") || lower.ends_with(".txz") {
+        AssetKind::TarXz
+    } else if lower.ends_with(".tar") {
+        AssetKind::Tar
+    } else if lower.ends_with(".appimage") {
+        AssetKind::RawAppImage
+    } else if lower.ends_with(".exe") || lower.ends_with(".bin") || lower.ends_with(".run") {
+        AssetKind::RawExe
+    } else {
+        AssetKind::Other
+    }
+}
+
+fn has_any(haystack: &str, tokens: &[&str]) -> bool {
+    tokens.iter().any(|token| haystack.contains(token))
+}
+
+fn os_family(os: &str) -> &'static str {
+    let lower = os.to_lowercase();
+    if lower.contains("win") {
+        "windows"
+    } else if lower.contains("mac") || lower.contains("darwin") {
+        "macos"
+    } else {
+        "linux"
+    }
+}
+
+fn arch_family(arch: &str) -> &'static str {
+    let lower = arch.to_lowercase();
+    if lower.contains("aarch64") || lower.contains("arm64") {
+        "arm64"
+    } else if lower.contains("x86_64") || lower.contains("amd64") || lower == "x64" {
+        "x86_64"
+    } else {
+        "other"
+    }
+}
+
+fn asset_score(name: &str, os: &str, arch: &str) -> i32 {
+    if is_checksum_asset(name) || is_disqualified_asset(name) {
+        return -1000;
+    }
+    let lower = name.to_lowercase();
+    let target_os = os_family(os);
+    let target_arch = arch_family(arch);
+    let kind = asset_kind(name);
+
+    let mut score = match kind {
+        AssetKind::Zip => 50,
+        AssetKind::TarGz => 48,
+        AssetKind::TarXz => 47,
+        AssetKind::Tar => 34,
+        AssetKind::RawAppImage => {
+            if target_os == "linux" {
+                46
+            } else {
+                -80
+            }
+        }
+        AssetKind::RawExe => {
+            if target_os == "windows" {
+                44
+            } else {
+                4
+            }
+        }
+        AssetKind::Other => return -1000,
+    };
+
+    let linux_tokens = ["linux", "ubuntu", "appimage"];
+    let windows_tokens = [
+        "windows",
+        "win64",
+        "win32",
+        "win-x64",
+        "win_x64",
+        "win-arm64",
+        "-win.",
+        "-win-",
+        "_win.",
+        "_win_",
+        ".exe",
+    ];
+    let mac_tokens = ["macos", "mac-os", "osx", "darwin", ".dmg", ".pkg"];
+    let other_tokens = [
+        "freebsd",
+        "openbsd",
+        "netbsd",
+        "dragonfly",
+        "solaris",
+        "illumos",
+        "android",
+    ];
+    if has_any(&lower, &other_tokens) {
+        return -1000;
+    }
+    let mentions_linux = has_any(&lower, &linux_tokens);
+    let mentions_windows = has_any(&lower, &windows_tokens);
+    let mentions_mac = has_any(&lower, &mac_tokens);
+    match target_os {
+        "linux" => {
+            if mentions_linux {
+                score += 25;
+            }
+            if mentions_windows || mentions_mac {
+                score -= 90;
+            }
+        }
+        "windows" => {
+            if mentions_windows {
+                score += 25;
+            }
+            if mentions_linux || mentions_mac {
+                score -= 90;
+            }
+        }
+        _ => {
+            if mentions_mac {
+                score += 25;
+            }
+            if mentions_linux || mentions_windows {
+                score -= 90;
+            }
+        }
+    }
+
+    let x64_tokens = ["x86_64", "x86-64", "amd64", "x64"];
+    let arm_tokens = ["arm64", "aarch64", "armv7", "armhf", "arm-"];
+    let x86_tokens = ["i386", "i686", "ia32", "32bit", "x86."];
+    let mentions_x64 = has_any(&lower, &x64_tokens);
+    let mentions_arm = has_any(&lower, &arm_tokens);
+    let mentions_x86 = has_any(&lower, &x86_tokens)
+        || (lower.contains("x86") && !lower.contains("x86_64") && !lower.contains("x86-64"));
+    match target_arch {
+        "x86_64" => {
+            if mentions_x64 {
+                score += 14;
+            }
+            if mentions_arm || mentions_x86 {
+                score -= 90;
+            }
+        }
+        "arm64" => {
+            if mentions_arm {
+                score += 14;
+            }
+            if mentions_x64 || mentions_x86 {
+                score -= 90;
+            }
+        }
+        _ => {}
+    }
+
+    if lower.contains("portable") {
+        score += 6;
+    }
+    if lower.contains("installer") || lower.contains("setup") {
+        score -= 4;
+    }
+    score
+}
+
+/// `*` stands for anything, so `Tool-*-x64.zip` keeps matching across versions.
+fn matches_filter(name: &str, filter: &str) -> bool {
+    let name = name.to_lowercase();
+    let mut rest = name.as_str();
+    filter
+        .to_lowercase()
+        .split('*')
+        .all(|part| match rest.find(part) {
+            Some(at) => {
+                rest = &rest[at + part.len()..];
+                true
+            }
+            None => false,
+        })
+}
+
+/// Replaces version-like runs (`1.2.3`) with `*`.
+fn filter_for(name: &str) -> String {
+    let mut out = String::new();
+    let mut rest = name;
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let end = rest[start..]
+            .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map_or(rest.len(), |len| start + len);
+        let run = rest[start..end].trim_end_matches('.');
+        out.push_str(&rest[..start]);
+        out.push_str(if run.contains('.') { "*" } else { run });
+        rest = &rest[start + run.len()..];
+    }
+    out + rest
+}
+
+fn installable(name: &str) -> bool {
+    asset_kind(name) != AssetKind::Other && !is_checksum_asset(name) && !is_disqualified_asset(name)
+}
+
+fn select_asset<'a>(
+    assets: &'a [GithubAsset],
+    filter: Option<&str>,
+    os: &str,
+    arch: &str,
+) -> Option<&'a GithubAsset> {
+    let filter = filter.map(str::trim).filter(|f| !f.is_empty());
+    assets
+        .iter()
+        .filter(|asset| installable(&asset.name))
+        .map(|asset| (asset_score(&asset.name, os, arch), asset))
+        // An explicit filter overrides the platform guess.
+        .filter(|(score, asset)| match filter {
+            Some(filter) => matches_filter(&asset.name, filter),
+            None => *score > 0,
+        })
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.name.cmp(&a.1.name)))
+        .map(|(_, asset)| asset)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn release_notes(body: &str) -> Option<String> {
+    let cleaned = body.replace('\r', "");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(trimmed, 6000))
+    }
+}
+
+pub(crate) fn update_client() -> Client {
+    Client::builder()
+        .user_agent(USER_AGENT)
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+fn resolve_github(
+    client: &Client,
+    repo: &str,
+    prerelease: bool,
+    hint: Option<&str>,
+) -> Result<ResolvedRelease> {
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
+    let mut request = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    // Anonymous requests are limited to 60 per hour.
+    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send()?;
+    if !response.status().is_success() {
+        let status = response.status();
+        let body = response.text().unwrap_or_default();
+        let detail = body
+            .lines()
+            .find(|line| line.contains("message"))
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '{' || c == '}' || c == ' ');
+        return Err(Error::msg(format!(
+            "GitHub returned {status}{}",
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", truncate_chars(detail, 180))
+            }
+        )));
+    }
+    let releases: Vec<GithubRelease> = response.json()?;
+    let mut eligible: Vec<GithubRelease> = releases
+        .into_iter()
+        .filter(|release| !release.draft && !release.tag_name.trim().is_empty())
+        .filter(|release| prerelease || !release.prerelease)
+        .collect();
+    if eligible.is_empty() {
+        return Err(Error::msg(format!(
+            "No published releases found for {repo}{}",
+            if prerelease {
+                ""
+            } else {
+                " (prereleases are ignored)"
+            }
+        )));
+    }
+    eligible
+        .sort_by(|a, b| compare_versions(&clean_version(&b.tag_name), &clean_version(&a.tag_name)));
+    let release = eligible.remove(0);
+    let latest_version = clean_version(&release.tag_name);
+    let checksum_url = release
+        .assets
+        .iter()
+        .find(|asset| is_checksum_asset(&asset.name))
+        .map(|asset| asset.browser_download_url.clone());
+    let asset = select_asset(
+        &release.assets,
+        hint,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+    .map(|selected| ReleaseAsset {
+        name: selected.name.clone(),
+        url: selected.browser_download_url.clone(),
+        size: Some(selected.size).filter(|size| *size > 0),
+        sha256: selected
+            .digest
+            .as_deref()
+            .and_then(|digest| digest.strip_prefix("sha256:"))
+            .map(str::to_lowercase),
+        checksum_url,
+    });
+    let choices = release
+        .assets
+        .iter()
+        .filter(|asset| installable(&asset.name))
+        .map(|asset| AssetChoice {
+            name: asset.name.clone(),
+            size: Some(asset.size).filter(|size| *size > 0),
+            filter: filter_for(&asset.name),
+        })
+        .collect();
+
+    Ok(ResolvedRelease {
+        latest_version,
+        prerelease: release.prerelease,
+        published_at: release.published_at,
+        notes: release.body.as_deref().and_then(release_notes),
+        release_url: release.html_url,
+        asset,
+        choices,
+    })
+}
+
+fn is_sha256(hash: &str) -> bool {
+    hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn resolve_manifest(client: &Client, url: &str) -> Result<ResolvedRelease> {
+    let response = client.get(url).send()?;
+    if !response.status().is_success() {
+        return Err(Error::msg(format!(
+            "Manifest request returned {}",
+            response.status()
+        )));
+    }
+    let manifest: ManifestRelease = response.json()?;
+    let version = clean_version(&manifest.version);
+    if version.trim().is_empty() {
+        return Err(Error::msg("Manifest is missing a version"));
+    }
+    require_secure(&manifest.url)?;
+    let asset_name = manifest
+        .asset_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| {
+            manifest
+                .url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&manifest.url)
+                .rsplit('/')
+                .next()
+                .unwrap_or("download.bin")
+                .to_string()
+        });
+    let sha256 = manifest.sha256.map(|raw| raw.trim().to_lowercase());
+    if sha256.as_ref().is_some_and(|hash| !is_sha256(hash)) {
+        return Err(Error::msg("Manifest sha256 is not a valid SHA-256 hash"));
+    }
+    Ok(ResolvedRelease {
+        latest_version: version,
+        prerelease: false,
+        published_at: manifest.published_at,
+        notes: manifest.notes.as_deref().and_then(release_notes),
+        release_url: manifest.release_url,
+        choices: vec![AssetChoice {
+            name: asset_name.clone(),
+            size: None,
+            filter: String::new(),
+        }],
+        asset: Some(ReleaseAsset {
+            name: asset_name,
+            url: manifest.url,
+            size: None,
+            sha256,
+            checksum_url: None,
+        }),
+    })
+}
+
+fn resolve_latest(client: &Client, source: &UpdateSource) -> Result<ResolvedRelease> {
+    match &normalize_update_source(source.clone())? {
+        UpdateSource::Github {
+            repo,
+            asset,
+            prerelease,
+        } => resolve_github(client, repo, *prerelease, asset.as_deref()),
+        UpdateSource::Manifest { url } => resolve_manifest(client, url),
+    }
+}
+
+fn check_from_release(
+    app_id: &str,
+    current_version: &str,
+    release: &ResolvedRelease,
+    now: &str,
+) -> UpdateCheck {
+    let asset = release.asset.as_ref();
+    UpdateCheck {
+        app_id: app_id.to_string(),
+        current_version: current_version.to_string(),
+        latest_version: Some(release.latest_version.clone()),
+        available: is_newer(&release.latest_version, current_version),
+        prerelease: release.prerelease,
+        published_at: release.published_at.clone(),
+        notes: release.notes.clone(),
+        asset_name: asset.map(|a| a.name.clone()),
+        asset_url: asset.map(|a| a.url.clone()),
+        asset_size: asset.and_then(|a| a.size),
+        sha256: asset.and_then(|a| a.sha256.clone()),
+        release_url: release.release_url.clone(),
+        checked_at: now.to_string(),
+        error: asset.is_none().then(|| NO_ASSET.to_string()),
+    }
+}
+
+fn check_app(
+    client: &Client,
+    manifest: &AppManifest,
+    source: &UpdateSource,
+    now: &str,
+) -> UpdateCheck {
+    match resolve_latest(client, source) {
+        Ok(release) => check_from_release(&manifest.id, &manifest.version, &release, now),
+        Err(err) => UpdateCheck {
+            app_id: manifest.id.clone(),
+            current_version: manifest.version.clone(),
+            latest_version: None,
+            available: false,
+            prerelease: false,
+            published_at: None,
+            notes: None,
+            asset_name: None,
+            asset_url: None,
+            asset_size: None,
+            sha256: None,
+            release_url: None,
+            checked_at: now.to_string(),
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn parse_checksum(text: &str, asset_name: &str) -> Option<String> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let first = lines.next()?;
+    for line in std::iter::once(first).chain(lines) {
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        let hash = hash.trim_start_matches('\\').to_lowercase();
+        if !is_sha256(&hash) {
+            continue;
+        }
+        match parts.next() {
+            None => return Some(hash),
+            Some(file) => {
+                let file = file.trim_start_matches('*').trim_start_matches("./");
+                if file == asset_name || file.ends_with(&format!("/{asset_name}")) {
+                    return Some(hash);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn emit(
+    progress: &mut dyn FnMut(UpdateProgress),
+    app_id: &str,
+    stage: UpdateStage,
+    downloaded: Option<u64>,
+    total: Option<u64>,
+    message: impl Into<String>,
+) {
+    progress(UpdateProgress {
+        app_id: app_id.to_string(),
+        stage,
+        downloaded,
+        total,
+        message: message.into(),
+    });
+}
+
+fn extract_archive(archive: &Path, asset_name: &str, extract_dir: &Path) -> Result<()> {
+    fs::create_dir_all(extract_dir)?;
+    let file = File::open(archive)?;
+    match asset_kind(asset_name) {
+        AssetKind::Zip => zip::ZipArchive::new(file)?.extract(extract_dir)?,
+        AssetKind::TarGz => tar::Archive::new(GzDecoder::new(file)).unpack(extract_dir)?,
+        AssetKind::TarXz => {
+            tar::Archive::new(liblzma::read::XzDecoder::new_multi_decoder(file)).unpack(extract_dir)?
+        }
+        AssetKind::Tar => tar::Archive::new(file).unpack(extract_dir)?,
+        AssetKind::RawAppImage | AssetKind::RawExe => {
+            let target = extract_dir.join(asset_name);
+            fs::copy(archive, &target)?;
+            make_executable(&target)?;
+        }
+        AssetKind::Other => {
+            return Err(Error::msg(format!(
+                "Unsupported release file '{asset_name}'. Use .zip, .tar.gz, .tar.xz, .tar, .AppImage or .exe."
+            )))
+        }
+    }
+    Ok(())
+}
+
+/// A verified, extracted release waiting to be moved into the library.
+#[derive(Debug)]
+pub struct Staged {
+    dir: PathBuf,
+    pub(crate) content: PathBuf,
+    pub(crate) release: ResolvedRelease,
+}
+
+#[cfg(test)]
+impl Staged {
+    pub(crate) fn for_test(dir: PathBuf, version: &str) -> Self {
+        Self {
+            content: dir.join("content"),
+            dir,
+            release: ResolvedRelease {
+                latest_version: version.into(),
+                prerelease: false,
+                published_at: None,
+                notes: None,
+                release_url: None,
+                asset: None,
+                choices: Vec::new(),
+            },
+        }
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = remove_path(&self.dir);
+    }
+}
+
+/// The network half of the engine. Works without the library lock, so launching
+/// other apps stays possible during a long download.
+#[derive(Clone)]
+pub struct Fetcher {
+    pub(crate) client: Client,
+    pub(crate) library: PathBuf,
+}
+
+impl Fetcher {
+    pub fn preview(&self, source: UpdateSource) -> Result<ReleasePreview> {
+        let source = normalize_update_source(source)?;
+        let release = resolve_latest(&self.client, &source)?;
+        let name = match &source {
+            UpdateSource::Github { repo, .. } => {
+                repo.split('/').next_back().unwrap_or(repo).to_string()
+            }
+            UpdateSource::Manifest { .. } => release
+                .asset
+                .as_ref()
+                .map(|asset| {
+                    let stem = Path::new(&asset.name).file_stem().unwrap_or_default();
+                    friendly_name(&stem.to_string_lossy())
+                })
+                .unwrap_or_default(),
+        };
+        Ok(ReleasePreview {
+            name,
+            version: release.latest_version,
+            prerelease: release.prerelease,
+            published_at: release.published_at,
+            notes: release.notes,
+            release_url: release.release_url,
+            selected: release.asset.map(|asset| asset.name),
+            assets: release.choices,
+        })
+    }
+
+    pub fn check(&self, apps: &[AppManifest]) -> Vec<UpdateCheck> {
+        let now = now_rfc3339();
+        let mut checks = Vec::new();
+        for batch in apps.chunks(8) {
+            std::thread::scope(|scope| {
+                let jobs: Vec<_> = batch
+                    .iter()
+                    .filter_map(|app| Some((app, app.update_source.as_ref()?)))
+                    .map(|(app, source)| scope.spawn(|| check_app(&self.client, app, source, &now)))
+                    .collect();
+                checks.extend(jobs.into_iter().filter_map(|job| job.join().ok()));
+            });
+        }
+        checks
+    }
+
+    /// Downloads, verifies and extracts the latest release. `key` labels progress events.
+    /// With `newer_than`, stops before downloading unless the release is an upgrade.
+    pub fn fetch(
+        &self,
+        key: &str,
+        newer_than: Option<&str>,
+        source: &UpdateSource,
+        progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<Staged> {
+        emit(
+            progress,
+            key,
+            UpdateStage::Checking,
+            None,
+            None,
+            "Checking release source",
+        );
+        let release = resolve_latest(&self.client, source)?;
+        if let Some(current) = newer_than.filter(|v| !is_newer(&release.latest_version, v)) {
+            return Err(Error::msg(format!(
+                "Already on the latest version (v{current})"
+            )));
+        }
+        let asset = release.asset.clone().ok_or_else(|| Error::msg(NO_ASSET))?;
+        let name = sanitize_file_name(&asset.name);
+        let dir = self.library.join(STAGING).join(short_id());
+        fs::create_dir_all(&dir)?;
+        let mut staged = Staged {
+            content: dir.join("extract"),
+            dir,
+            release,
+        };
+
+        let archive = staged.dir.join(&name);
+        let size = self.download(key, &asset, &archive, progress)?;
+        emit(
+            progress,
+            key,
+            UpdateStage::Verifying,
+            Some(size),
+            Some(size),
+            "Verifying checksum",
+        );
+        if let Some(expected) = self.expected_checksum(&asset)? {
+            let actual = sha256_file(&archive)?;
+            if actual != expected {
+                return Err(Error::msg(format!(
+                    "Checksum mismatch for {name}: expected {expected}, got {actual}"
+                )));
+            }
+        }
+
+        emit(
+            progress,
+            key,
+            UpdateStage::Extracting,
+            Some(size),
+            Some(size),
+            "Extracting release",
+        );
+        extract_archive(&archive, &name, &staged.content)?;
+        // Archives usually wrap everything in one versioned folder.
+        let children: Vec<PathBuf> = fs::read_dir(&staged.content)?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .collect();
+        if let [only] = children.as_slice() {
+            if only.is_dir() {
+                staged.content = only.clone();
+            }
+        }
+        emit(
+            progress,
+            key,
+            UpdateStage::Installing,
+            Some(size),
+            Some(size),
+            "Installing",
+        );
+        Ok(staged)
+    }
+
+    fn download(
+        &self,
+        key: &str,
+        asset: &ReleaseAsset,
+        target: &Path,
+        progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<u64> {
+        let mut response = self.client.get(&asset.url).send()?.error_for_status()?;
+        let total = response.content_length().or(asset.size);
+        let message = format!("Downloading {}", asset.name);
+        let mut file = File::create(target)?;
+        let mut downloaded = 0u64;
+        let mut last_reported = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        emit(
+            progress,
+            key,
+            UpdateStage::Downloading,
+            Some(0),
+            total,
+            message.as_str(),
+        );
+        loop {
+            let read = response.read(&mut buf)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read])?;
+            downloaded += read as u64;
+            if downloaded - last_reported >= 256 * 1024 {
+                emit(
+                    progress,
+                    key,
+                    UpdateStage::Downloading,
+                    Some(downloaded),
+                    total,
+                    message.as_str(),
+                );
+                last_reported = downloaded;
+            }
+        }
+        file.flush()?;
+        Ok(downloaded)
+    }
+
+    /// `None` means the publisher offers no checksum. A checksum that cannot be read is an error.
+    fn expected_checksum(&self, asset: &ReleaseAsset) -> Result<Option<String>> {
+        if asset.sha256.is_some() {
+            return Ok(asset.sha256.clone());
+        }
+        let Some(url) = &asset.checksum_url else {
+            return Ok(None);
+        };
+        let text = self.client.get(url).send()?.error_for_status()?.text()?;
+        parse_checksum(&text, &asset.name).map(Some).ok_or_else(|| {
+            Error::msg(format!(
+                "Checksum file did not contain an entry for {}",
+                asset.name
+            ))
+        })
+    }
+}
+
+/// Picks the launchable file in new content, preferring the one used before.
+pub(crate) fn pick_executable(
+    content: &Path,
+    app_name: &str,
+    previous: Option<&str>,
+) -> Result<String> {
+    if let Some(previous) = previous.filter(|rel| content.join(rel).is_file()) {
+        return Ok(previous.to_string());
+    }
+    let found = list_executables(content, app_name);
+    let old_name = previous.and_then(|rel| rel.rsplit('/').next());
+    found
+        .iter()
+        .find(|exe| Some(exe.name.as_str()) == old_name)
+        .or(found.first())
+        .map(|exe| exe.path.clone())
+        .ok_or_else(|| Error::msg("The release does not contain an executable. Pick another file."))
+}
+
+/// Remembers which files a release shipped, so the next update can tell them from user files.
+pub(crate) fn record_shipped(content: &Path) -> Result<()> {
+    write_json(&content.join(SHIPPED), &list_files(content))
+}
+
+/// Brings user files from the installed folder into the new release: every data path,
+/// plus any file the old release did not ship and the new one does not replace.
+pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Result<()> {
+    for rel in &manifest.data_paths {
+        let rel = normalize_rel_path(rel).map_err(Error::msg)?;
+        if fs::symlink_metadata(old.join(&rel)).is_ok() {
+            remove_path(&new.join(&rel))?;
+            copy_path(&old.join(&rel), &new.join(&rel))?;
+        }
+    }
+    // Apps added from a folder have no shipped list: keep everything but the old executable.
+    let shipped: HashSet<String> = read_json(&old.join(SHIPPED))?
+        .unwrap_or_else(|| HashSet::from([manifest.executable.clone()]));
+    for rel in list_files(old) {
+        if !shipped.contains(&rel) && fs::symlink_metadata(new.join(&rel)).is_err() {
+            copy_path(&old.join(&rel), &new.join(&rel))?;
+        }
+    }
+    Ok(())
+}
+
+/// Cleans up after a crash: drops partial downloads and restores an app caught mid-swap.
+pub(crate) fn recover(library: &Path) -> Result<()> {
+    remove_path(&library.join(STAGING))?;
+    for entry in fs::read_dir(library)?.filter_map(|e| e.ok()) {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some((_, id)) = name
+            .strip_prefix(BACKUP)
+            .and_then(|rest| rest.split_once('-'))
+        else {
+            continue;
+        };
+        if library.join(id).exists() {
+            remove_path(&entry.path())?;
+        } else {
+            fs::rename(entry.path(), library.join(id))?;
+        }
+    }
+    Ok(())
+}
+
+/// Swaps the new folder in and puts the old one back if that fails.
+pub(crate) fn swap_folders(folder: &Path, new: &Path, library: &Path) -> Result<()> {
+    let id = folder.file_name().unwrap_or_default().to_string_lossy();
+    let backup = library.join(format!("{BACKUP}{}-{id}", short_id()));
+    fs::rename(folder, &backup)?;
+    if let Err(err) = fs::rename(new, folder) {
+        fs::rename(&backup, folder)?;
+        return Err(Error::msg(format!(
+            "Could not replace the app folder: {err}"
+        )));
+    }
+    let _ = remove_path(&backup);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_numeric_and_prerelease_versions() {
+        assert!(is_newer("1.2.0", "1.1.9"));
+        assert!(is_newer("v2.0", "1.9.9"));
+        assert!(!is_newer("1.2.0", "1.2"));
+        assert!(!is_newer("1.2.0", "1.2.0"));
+        assert!(is_newer("1.2.1", "1.2.0-beta.1"));
+        assert!(is_newer("1.2.0", "1.2.0-rc.1"));
+        assert!(is_newer("1.2.0-rc.2", "1.2.0-rc.1"));
+        assert!(!is_newer("1.2.0-beta", "1.2.0"));
+        assert!(is_newer("release-1.3.0", "1.2.9"));
+        assert_eq!(clean_version("v1.8.2"), "1.8.2");
+        assert_eq!(clean_version("nightly-2026"), "nightly-2026");
+    }
+
+    #[test]
+    fn parses_github_repo_formats() {
+        assert_eq!(
+            parse_github_repo("owner/repo").as_deref(),
+            Some("owner/repo")
+        );
+        assert_eq!(
+            parse_github_repo("https://github.com/Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_repo("github.com/owner/repo/releases/latest").as_deref(),
+            Some("owner/repo")
+        );
+        assert!(parse_github_repo("not a repo").is_none());
+        assert!(parse_github_repo("owner/").is_none());
+    }
+
+    #[test]
+    fn selects_platform_portable_asset() {
+        let assets = vec![
+            GithubAsset {
+                name: "App-1.0.0-windows-x64.zip".into(),
+                browser_download_url: "https://example.test/win.zip".into(),
+                size: 10,
+                digest: None,
+            },
+            GithubAsset {
+                name: "App-1.0.0-linux-x86_64.AppImage".into(),
+                browser_download_url: "https://example.test/linux.AppImage".into(),
+                size: 20,
+                digest: None,
+            },
+            GithubAsset {
+                name: "App-1.0.0-linux-arm64.tar.gz".into(),
+                browser_download_url: "https://example.test/arm.tar.gz".into(),
+                size: 30,
+                digest: None,
+            },
+            GithubAsset {
+                name: "SHA256SUMS.txt".into(),
+                browser_download_url: "https://example.test/sums".into(),
+                size: 1,
+                digest: None,
+            },
+        ];
+        let chosen = select_asset(&assets, None, "linux", "x86_64").unwrap();
+        assert_eq!(chosen.name, "App-1.0.0-linux-x86_64.AppImage");
+        let hinted = select_asset(&assets, Some("windows"), "linux", "x86_64").unwrap();
+        assert_eq!(hinted.name, "App-1.0.0-windows-x64.zip");
+        assert!(select_asset(&assets, Some("macos"), "linux", "x86_64").is_none());
+        // Never fall back to a build for another system.
+        assert!(select_asset(&assets[..1], None, "linux", "x86_64").is_none());
+        assert!(select_asset(&assets[2..], None, "linux", "x86_64").is_none());
+    }
+
+    #[test]
+    fn skips_builds_for_other_unixes() {
+        assert!(asset_score("tool-freebsd-amd64-v2.2.0.tar.gz", "linux", "x86_64") < 0);
+        assert!(asset_score("tool-android-arm64.zip", "linux", "aarch64") < 0);
+    }
+
+    #[test]
+    fn asset_filter_survives_version_bumps() {
+        let filter = filter_for("KeePassXC-2.7.9-x86_64.AppImage");
+        assert_eq!(filter, "KeePassXC-*-x86_64.AppImage");
+        assert!(matches_filter("KeePassXC-2.8.0-x86_64.AppImage", &filter));
+        assert!(!matches_filter("KeePassXC-2.8.0-aarch64.AppImage", &filter));
+        assert_eq!(filter_for("rg.7z"), "rg.7z");
+    }
+
+    #[test]
+    fn plain_http_is_local_only() {
+        assert!(require_secure("https://example.test/a").is_ok());
+        assert!(require_secure("http://127.0.0.1:80/a").is_ok());
+        assert!(require_secure("http://example.test/a").is_err());
+        assert!(require_secure("http://127.0.0.1.example.test/a").is_err());
+    }
+
+    #[test]
+    fn parses_checksum_lines() {
+        let sums =
+            "a".repeat(64) + "  App-1.0-linux.zip\n" + &"b".repeat(64) + " *App-1.0-win.zip\n";
+        assert_eq!(
+            parse_checksum(&sums, "App-1.0-linux.zip"),
+            Some("a".repeat(64))
+        );
+        assert_eq!(
+            parse_checksum(&sums, "App-1.0-win.zip"),
+            Some("b".repeat(64))
+        );
+        assert_eq!(parse_checksum(&sums, "other.zip"), None);
+    }
+}
