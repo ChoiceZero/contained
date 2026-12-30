@@ -48,14 +48,19 @@ where
 async fn bootstrap(app: AppHandle) -> Result<Bootstrap, String> {
     // Opened here and not during startup, so a failure gets a screen with a retry button.
     if app.try_state::<Library>().is_none() {
-        let open = || -> CoreResult<Manager> {
-            let dir = app
+        let handle = app.clone();
+        let open = move || -> CoreResult<Manager> {
+            let dir = handle
                 .path()
                 .app_data_dir()
                 .map_err(|err| Error::msg(err.to_string()))?;
             Manager::open(dir, PlatformDirs::from_system()?)
         };
-        app.manage::<Library>(Arc::new(Mutex::new(open().map_err(|err| err.to_string())?)));
+        let manager = tauri::async_runtime::spawn_blocking(open)
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())?;
+        app.manage::<Library>(Arc::new(Mutex::new(manager)));
     }
     change(app.state(), |_| Ok(())).await
 }

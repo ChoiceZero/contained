@@ -1,13 +1,20 @@
 {
   "name": "contained",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.0.0",
+  "description": "Launch, install and update portable apps from one library",
+  "license": "MIT",
+  "author": {
+    "name": "Unax Martinez Llorente (ChoiceZero)",
+    "url": "https://github.com/ChoiceZero"
+  },
+  "repository": "https://github.com/ChoiceZero/contained",
+  "funding": "https://github.com/sponsors/ChoiceZero",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1 --port 1420",
-    "build": "tsc --noEmit && vite build",
-    "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "typecheck": "tsc --noEmit",
+    "dev": "npm run licenses && vite --host 127.0.0.1 --port 1420",
+    "build": "npm run licenses && tsc --noEmit && vite build",
+    "licenses": "node scripts/licenses.mjs",
     "test": "vitest run",
     "tauri": "tauri"
   },

@@ -1,38 +1,35 @@
+import { locale, t } from './i18n';
+
 export function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (!(bytes > 0)) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];
   const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
   const value = bytes / 1024 ** exponent;
-  let digits = 1;
-  if (exponent === 0) digits = 0;
-  else if (value >= 100) digits = 0;
-  const rounded = value.toFixed(digits);
-  const trimmed = rounded.endsWith('.0') ? rounded.slice(0, -2) : rounded;
-  return `${trimmed} ${units[exponent]}`;
+  const text = value.toLocaleString(locale(), { maximumFractionDigits: value < 100 ? 1 : 0 });
+  return `${text} ${units[exponent]}`;
 }
 
 export function relativeTime(iso: string | null | undefined, now = Date.now()): string {
-  if (!iso) return 'Never';
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return 'Unknown';
-  const diff = Math.max(0, now - then);
-  const minutes = Math.floor(diff / 60_000);
-  if (minutes < 1) return 'Just now';
-  if (minutes < 60) return `${minutes}m ago`;
-  const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  if (days < 30) return `${days}d ago`;
-  const months = Math.floor(days / 30);
-  if (months < 12) return `${months}mo ago`;
-  return `${Math.floor(days / 365)}y ago`;
+  const then = new Date(iso ?? NaN).getTime();
+  if (Number.isNaN(then)) return t('time.never');
+  const minutes = Math.floor(Math.max(0, now - then) / 60_000);
+  if (minutes < 1) return t('time.now');
+  const format = new Intl.RelativeTimeFormat(locale(), { style: 'narrow' });
+  const steps = [
+    ['year', 525_600],
+    ['month', 43_200],
+    ['day', 1440],
+    ['hour', 60],
+    ['minute', 1],
+  ] as const;
+  const [unit, size] = steps.find(([, length]) => minutes >= length)!;
+  return format.format(-Math.floor(minutes / size), unit);
 }
 
-export function formatDate(iso: string | null | undefined, withYear = true): string {
-  if (!iso) return '—';
+export function formatDate(iso: string, withYear = true): string {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return '—';
-  return date.toLocaleDateString('en-US', {
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleDateString(locale(), {
     month: 'short',
     day: 'numeric',
     ...(withYear ? { year: 'numeric' } : {}),
@@ -47,11 +44,7 @@ export function glyphFor(icon: string, name: string): string {
   return first.toUpperCase();
 }
 
-export function plural(count: number, singular: string, pluralForm?: string): string {
-  return `${count} ${count === 1 ? singular : pluralForm ?? `${singular}s`}`;
-}
-
-export function dayKey(date: Date): string {
+function dayKey(date: Date): string {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
   const day = String(date.getDate()).padStart(2, '0');

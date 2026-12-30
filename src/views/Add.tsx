@@ -3,21 +3,22 @@ import { File, FolderOpen, Search } from 'lucide-react';
 import type { ReleasePreview, SourceInspection, UpdateSource } from '../types';
 import { backend } from '../lib/backend';
 import { formatBytes, formatDate, splitArgs } from '../lib/format';
-import { Field, Header, ProgressBar, SourceFields, draftFrom, toSource, type Shell } from '../ui';
+import { t } from '../lib/i18n';
+import { Field, Header, Markdown, ProgressBar, SourceFields, Tabs, draftFrom, toSource, type Shell } from '../ui';
 
 export function Add({ shell, initialPath }: { shell: Shell; initialPath?: string }) {
   const [tab, setTab] = useState<'release' | 'folder'>(initialPath ? 'folder' : 'release');
   return (
     <>
-      <Header title="Add app">
-        <div className="tabs" role="tablist">
-          <button role="tab" aria-selected={tab === 'release'} onClick={() => setTab('release')}>
-            From a release
-          </button>
-          <button role="tab" aria-selected={tab === 'folder'} onClick={() => setTab('folder')}>
-            From this computer
-          </button>
-        </div>
+      <Header title={t('nav.add')}>
+        <Tabs
+          tabs={[
+            { id: 'release', label: t('add.release') },
+            { id: 'folder', label: t('add.computer') },
+          ]}
+          value={tab}
+          onChange={setTab}
+        />
       </Header>
       <div className="scroll page narrow">
         {tab === 'release' ? <FromRelease shell={shell} /> : <FromFolder shell={shell} initialPath={initialPath} />}
@@ -58,7 +59,12 @@ function FromRelease({ shell }: { shell: Shell }) {
   const install = async () => {
     // Only pin a filter when the automatic choice was overridden.
     const filter = asset === preview?.selected ? null : (preview?.assets.find((a) => a.name === asset)?.filter ?? null);
-    const ok = await shell.run('new', 'Installing', () => backend.installRelease(name, source(filter)), `Installed ${name}`);
+    const ok = await shell.run(
+      'new',
+      t('busy.installing'),
+      () => backend.installRelease(name, source(filter)),
+      t('installed', { name }),
+    );
     if (ok) shell.go('library');
   };
 
@@ -71,8 +77,8 @@ function FromRelease({ shell }: { shell: Shell }) {
         }}
       >
         <Field
-          label="Release page"
-          hint="A GitHub repository, or a link to a JSON manifest with version, url and sha256."
+          label={t('releasePage')}
+          hint={t('add.urlHint')}
         >
           <span className="input-row">
             <input
@@ -86,7 +92,7 @@ function FromRelease({ shell }: { shell: Shell }) {
               placeholder="https://github.com/owner/repo"
             />
             <button className={preview ? '' : 'primary'} disabled={looking || installing}>
-              <Search size={13} /> {looking ? 'Looking' : 'Look up'}
+              <Search size={13} /> {t(looking ? 'add.looking' : 'add.look')}
             </button>
           </span>
         </Field>
@@ -99,7 +105,7 @@ function FromRelease({ shell }: { shell: Shell }) {
               setPreview(null);
             }}
           />
-          Include prereleases
+          {t('prereleases')}
         </label>
       </form>
       {preview && (
@@ -113,37 +119,37 @@ function FromRelease({ shell }: { shell: Shell }) {
           <h2>
             {preview.name} <span className="mono muted">{preview.version}</span>
           </h2>
-          {preview.publishedAt && <p className="muted">Released {formatDate(preview.publishedAt)}</p>}
-          <Field label="Name">
+          {preview.publishedAt && <p className="muted">{t('released', { date: formatDate(preview.publishedAt) })}</p>}
+          <Field label={t('field.name')}>
             <input required value={name} onChange={(event) => setName(event.target.value)} />
           </Field>
           <Field
-            label="File"
-            hint={preview.selected ? undefined : 'No file clearly matches this system. Check before you install.'}
+            label={t('add.file')}
+            hint={preview.selected ? undefined : t('add.noMatch')}
           >
             <select required value={asset} onChange={(event) => setAsset(event.target.value)}>
               <option value="" disabled>
-                {preview.assets.length ? 'Choose a file' : 'This release has no portable files'}
+                {t(preview.assets.length ? 'add.chooseFile' : 'add.noFiles')}
               </option>
               {preview.assets.map((item) => (
                 <option key={item.name} value={item.name}>
                   {item.name}
                   {item.size != null && ` (${formatBytes(item.size)})`}
-                  {item.name === preview.selected && ' · suggested'}
+                  {item.name === preview.selected && ` · ${t('add.suggested')}`}
                 </option>
               ))}
             </select>
           </Field>
           {preview.notes && (
             <details>
-              <summary>Release notes</summary>
-              <pre>{preview.notes}</pre>
+              <summary>{t('releaseNotes')}</summary>
+              <Markdown text={preview.notes} />
             </details>
           )}
           {shell.progress.new && <ProgressBar progress={shell.progress.new} />}
           <div className="dialog-actions">
             <button className="primary" disabled={installing || !asset}>
-              {installing ? 'Installing' : 'Install'}
+              {installing ? shell.busy.new : t('add.install')}
             </button>
           </div>
         </form>
@@ -163,19 +169,19 @@ function FromFolder({ shell, initialPath }: { shell: Shell; initialPath?: string
   return (
     <>
       <div className="field">
-        <span className="field-label">Portable app</span>
+        <span className="field-label">{t('add.portable')}</span>
         <span className="input-row">
           <button
             className={found ? '' : 'primary'}
-            onClick={() => void backend.pick('folder', 'Choose app folder').then(inspect, shell.fail)}
+            onClick={() => void backend.pick('folder', t('add.pickFolder')).then(inspect, shell.fail)}
           >
-            <FolderOpen size={13} /> Choose folder
+            <FolderOpen size={13} /> {t('add.pickFolder')}
           </button>
-          <button onClick={() => void backend.pick('file', 'Choose executable').then(inspect, shell.fail)}>
-            <File size={13} /> Choose executable
+          <button onClick={() => void backend.pick('file', t('add.pickFile')).then(inspect, shell.fail)}>
+            <File size={13} /> {t('add.pickFile')}
           </button>
         </span>
-        <span className="hint">Pick the app’s folder, or a single AppImage. Other files bring their whole folder.</span>
+        <span className="hint">{t('add.pickHint')}</span>
       </div>
       {found && <Setup key={found.sourceDir} found={found} shell={shell} />}
     </>
@@ -196,11 +202,11 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
     setForm({ ...form, [key]: event.target.value });
   const outside = found.externalData.filter((item) => item.exists);
 
-  if (found.alreadyManaged) return <p className="card">This folder is already in a Contained library.</p>;
+  if (found.alreadyManaged) return <p className="card">{t('add.managed')}</p>;
   const add = async () => {
     const ok = await shell.run(
       'new',
-      'Adding',
+      t('busy.adding'),
       () =>
         backend.addApp({
           ...form,
@@ -212,7 +218,7 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
           dataPaths,
           updateSource: toSource(source),
         }),
-      `Added ${form.name}`,
+      t('added', { name: form.name }),
     );
     if (ok) shell.go('library');
   };
@@ -226,19 +232,19 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
     >
       <p className="muted">
         <span className="mono">{found.sourceDir}</span>, {formatBytes(found.totalBytes)}.{' '}
-        {found.inLibrary ? 'Already in your library folder, so it stays where it is.' : 'Copied into your library. The original stays.'}
+        {t(found.inLibrary ? 'add.inPlace' : 'add.copied')}
       </p>
       <div className="form-grid">
-        <Field label="Name">
+        <Field label={t('field.name')}>
           <input required value={form.name} onChange={set('name')} />
         </Field>
-        <Field label="Version">
+        <Field label={t('field.version')}>
           <input required className="mono" value={form.version} onChange={set('version')} />
         </Field>
       </div>
-      <Field label="Executable">
+      <Field label={t('field.executable')}>
         <select required value={form.executable} onChange={set('executable')}>
-          {found.executables.length === 0 && <option value="">No executable found</option>}
+          {found.executables.length === 0 && <option value="">{t('add.noExe')}</option>}
           {found.executables.map((exe) => (
             <option key={exe.path} value={exe.path}>
               {exe.path} ({formatBytes(exe.sizeBytes)})
@@ -247,16 +253,16 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
         </select>
       </Field>
       <div className="form-grid">
-        <Field label="Category">
-          <input value={form.category} onChange={set('category')} placeholder="Other" />
+        <Field label={t('field.category')}>
+          <input value={form.category} onChange={set('category')} placeholder={t('category.other')} />
         </Field>
-        <Field label="Launch arguments">
+        <Field label={t('field.args')}>
           <input className="mono" value={form.args} onChange={set('args')} />
         </Field>
       </div>
       <fieldset>
-        <legend>App data in the folder</legend>
-        <p className="hint">Kept through every update.</p>
+        <legend>{t('add.dataInside')}</legend>
+        <p className="hint">{t('add.dataKept')}</p>
         {found.inFolderData.map((item) => (
           <label key={item.path} className="check">
             <input
@@ -267,13 +273,13 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
               }
             />
             <span className="mono grow">{item.path}</span>
-            <span className="muted num">{item.exists ? formatBytes(item.bytes) : 'Not created yet'}</span>
+            <span className="muted num">{item.exists ? formatBytes(item.bytes) : t('add.dataNew')}</span>
           </label>
         ))}
       </fieldset>
       <fieldset>
-        <legend>App data outside the folder</legend>
-        {outside.length === 0 && <p className="hint">None found. Contained keeps checking after you add the app.</p>}
+        <legend>{t('add.dataOutside')}</legend>
+        {outside.length === 0 && <p className="hint">{t('add.outsideNone')}</p>}
         {outside.map((item) => (
           <div key={item.path} className="check">
             <span className="mono grow">{item.displayPath}</span>
@@ -284,7 +290,7 @@ function Setup({ found, shell }: { found: SourceInspection; shell: Shell }) {
       <SourceFields draft={source} onChange={setSource} />
       <div className="dialog-actions">
         <button className="primary" disabled={!!shell.busy.new || !form.executable}>
-          {shell.busy.new ?? 'Add to library'}
+          {shell.busy.new ?? t('add.submit')}
         </button>
       </div>
     </form>
