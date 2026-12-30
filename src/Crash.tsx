@@ -4,7 +4,7 @@ import { bugReportUrl } from './lib/about';
 import { backend } from './lib/backend';
 import { t } from './lib/i18n';
 
-/** Opens a prefilled report in the browser. Nothing is sent until the user submits it there. */
+/** Opens a prefilled report in the browser. Nothing is published until the user submits it. */
 export function ReportBug({ what, onError }: { what?: string; onError?: (error: unknown) => void }) {
   const report = async () => {
     const version = await backend.version().catch(() => '');

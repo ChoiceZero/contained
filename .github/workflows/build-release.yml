@@ -130,6 +130,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/download-artifact@v8
         with:
+          pattern: build-* # CI uploads screenshots to the same run
           path: release-files
           merge-multiple: true # file names must differ between matrix builds
       - name: Publish

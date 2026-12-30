@@ -143,7 +143,7 @@ export function BehaviorSettings({ shell }: { shell: Shell }) {
 function DataSettings({ shell }: { shell: Shell }) {
   const [dialog, setDialog] = useState<'history' | 'reset' | null>(null);
   const [file, setFile] = useState<string | null>(null);
-  const [report, setReport] = useState<ImportReport | null>(null);
+  const [report, setReport] = useState<(ImportReport & { file: string }) | null>(null);
 
   const exportBackup = async () => {
     const path = await backend.saveBackup().catch(shell.fail);
@@ -202,11 +202,18 @@ function DataSettings({ shell }: { shell: Shell }) {
           onClose={() => setFile(null)}
           onDone={(result) => {
             setFile(null);
-            setReport(result);
+            setReport({ ...result, file });
           }}
         />
       )}
-      {report && <ReportDialog shell={shell} report={report} onClose={() => setReport(null)} />}
+      {report && (
+        <ReportDialog
+          shell={shell}
+          report={report}
+          onClose={() => setReport(null)}
+          onRetry={(result) => setReport({ ...result, file: report.file })}
+        />
+      )}
     </>
   );
 }
@@ -255,7 +262,17 @@ function ImportDialog({
   );
 }
 
-function ReportDialog({ shell, report, onClose }: { shell: Shell; report: ImportReport; onClose: () => void }) {
+function ReportDialog({
+  shell,
+  report,
+  onClose,
+  onRetry,
+}: {
+  shell: Shell;
+  report: ImportReport & { file: string };
+  onClose: () => void;
+  onRetry: (report: ImportReport) => void;
+}) {
   const installable = report.missing.filter((app) => app.updateSource);
   const installAll = async () => {
     onClose();
@@ -267,7 +284,14 @@ function ReportDialog({ shell, report, onClose }: { shell: Shell; report: Import
         t('installed', { name: app.name }),
       );
     }
-    shell.go('library');
+    // A second import gives the new installs their saved details and lists the ones that failed.
+    let result: ImportReport | undefined;
+    const ok = await shell.run('data', t('data.importing'), async () => {
+      result = await backend.importBackup(report.file, false);
+      return backend.bootstrap();
+    });
+    if (ok && result?.missing.some((app) => app.updateSource)) onRetry(result);
+    else if (ok) shell.go('library');
   };
   return (
     <Dialog title={t('data.imported')} onClose={onClose}>

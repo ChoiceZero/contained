@@ -392,6 +392,8 @@ pub fn list_executables(root: &Path, app_name: &str) -> Vec<ExeCandidate> {
         })
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().is_file())
+        // Paths are stored with `/`, so this name would point at a different file.
+        .filter(|entry| !entry.file_name().to_string_lossy().contains('\\'))
     {
         let Ok(meta) = entry.metadata() else {
             continue;

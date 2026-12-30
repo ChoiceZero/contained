@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest';
-import { formatBytes, joinArgs, launchesPerDay, splitArgs } from './format';
+import { formatBytes, joinArgs, launchesPerDay, plain, splitArgs } from './format';
 
 test('formats sizes', () => {
   expect([0, 512, 1536, 150 * 1024 ** 2].map(formatBytes)).toEqual(['0 B', '512 B', '1.5 KB', '150 MB']);
@@ -20,4 +20,10 @@ test('counts launches per day, including empty days', () => {
     { kind: 'launched', timestamp: at(1, 28) },
   ];
   expect(launchesPerDay(events, 3, today).map((day) => day.count)).toEqual([1, 0, 2]);
+});
+
+test('release notes lose markup but no content', () => {
+  expect(plain('Guide: <https://example.com/a>')).toBe('Guide: https://example.com/a');
+  expect(plain('Use `std::vector<int>` and **[docs](https://x.y)**<br>')).toBe('Use std::vector<int> and docs');
+  expect(plain('1 < 2 > 0')).toBe('1 < 2 > 0');
 });

@@ -7,7 +7,7 @@ use crate::util::list_files;
 /// One running program. Only filled in on Linux.
 pub struct Process {
     pub group: u32,
-    /// The program and its first argument, which is the file when a script runs in a shell.
+    /// The program and the first file it was given, which is the script when a shell runs one.
     files: Vec<PathBuf>,
 }
 
@@ -28,12 +28,20 @@ fn read(proc: &Path) -> Option<Process> {
         return None;
     }
     let group = fields.nth(1)?.parse().ok()?;
-    let mut files: Vec<PathBuf> = fs::read(proc.join("cmdline"))
-        .unwrap_or_default()
+    let cwd = fs::read_link(proc.join("cwd")).unwrap_or_default();
+    let command = fs::read(proc.join("cmdline")).unwrap_or_default();
+    let mut arguments = command
         .split(|byte| *byte == 0)
-        .take(2)
-        .map(|part| String::from_utf8_lossy(part).into_owned().into())
-        .collect();
+        .map(|part| String::from_utf8_lossy(part).into_owned());
+    let mut files = Vec::from_iter(arguments.next().map(|program| cwd.join(program)));
+    files.extend(
+        arguments
+            .filter(|argument| !argument.is_empty() && !argument.starts_with('-'))
+            .map(|argument| cwd.join(argument))
+            .find(|path| path.is_file()),
+    );
+    // A bare name like `sh` was found through PATH, not in the current folder.
+    files.retain(|path| path.is_file());
     files.extend(fs::read_link(proc.join("exe")));
     Some(Process { group, files })
 }

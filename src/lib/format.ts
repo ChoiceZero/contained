@@ -78,3 +78,18 @@ export function launchesPerDay(
     return { day, date, count: counts.get(day) ?? 0 };
   });
 }
+
+/** One line of Markdown as plain text. Code and `<https://...>` links keep their content. */
+export const plain = (line: string): string =>
+  line
+    .split(/(`[^`]+`)/)
+    .map((part, index) =>
+      index % 2
+        ? part.slice(1, -1)
+        : part
+            .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+            .replace(/<((?:https?:\/\/|mailto:)[^>\s]+)>/g, '$1')
+            .replace(/<!--.*?-->|<\/?[a-z][^>]*>/gi, '')
+            .replace(/\*\*|__|`/g, ''),
+    )
+    .join('');
