@@ -9,7 +9,7 @@ use crate::model::{
     AppManifest, DataCandidate, ExeCandidate, ExternalCandidate, SourceInspection, StorageEntry,
     StorageKind, StorageReport,
 };
-use crate::util::{display_path, expand_tilde, path_size, slugify};
+use crate::util::{display_path, expand_tilde, path_size, read_json, slugify};
 
 #[derive(Debug, Clone)]
 pub struct PlatformDirs {
@@ -369,6 +369,11 @@ fn exe_rank(rel: &str, folder_name: &str) -> i32 {
     score
 }
 
+pub fn is_managed(folder: &Path) -> bool {
+    let manifest = read_json::<AppManifest>(&folder.join(".contained").join("app.json"));
+    matches!(manifest, Ok(Some(_)))
+}
+
 /// Launchable files inside `root`, most likely main executable first.
 pub fn list_executables(root: &Path, app_name: &str) -> Vec<ExeCandidate> {
     let mut found: Vec<(i32, ExeCandidate)> = Vec::new();
@@ -479,7 +484,7 @@ pub fn inspect_source(raw_path: &str, dirs: &PlatformDirs) -> Result<SourceInspe
         .unwrap_or("Portable App")
         .to_string();
     let suggested_name = friendly_name(&folder_name);
-    let already_managed = source_dir.join(".contained").join("app.json").is_file();
+    let already_managed = is_managed(&source_dir);
     let executables = list_executables(&source_dir, &suggested_name);
 
     let selected_rel = selected_file.and_then(|file| {

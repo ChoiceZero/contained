@@ -14,16 +14,22 @@ use reqwest::blocking::Client;
 
 pub use crate::error::{Error, Result};
 use crate::model::{
-    ActivityEvent, AddAppInput, AppManifest, AppView, Bootstrap, LibrarySummary, Settings,
-    SettingsPatch, SourceInspection, StorageKind, SystemInfo, UpdateAppInput, UpdateCheck,
-    UpdateSource,
+    ActivityEvent, AddAppInput, AppManifest, AppView, Backup, Bootstrap, ImportReport,
+    LibrarySummary, MissingApp, ReleaseNotes, Settings, SettingsPatch, SourceInspection,
+    StorageKind, SystemInfo, UpdateAppInput, UpdateCheck, UpdateSource,
 };
 use crate::storage::{inspect_source, scan_storage, PlatformDirs};
 use crate::updates::{is_newer, normalize_update_source, update_client, Fetcher, Staged, STAGING};
 use crate::util::{
     expand_tilde, make_executable, new_id, normalize_data_paths, normalize_rel_path, now_rfc3339,
-    read_json, remove_path, slugify, stays_inside, validate_app_id, write_json,
+    read_json, read_json_or_default, remove_path, slugify, stays_inside, validate_app_id,
+    write_json,
 };
+
+const MAX_EVENTS: usize = 500;
+const BACKUP_VERSION: u32 = 1;
+const SELF_UPDATE: &str = "self_update.json";
+const CHANGELOG: &str = "changelog.json";
 
 type InstalledApp = (AppManifest, PathBuf);
 
@@ -42,15 +48,13 @@ impl Manager {
     pub fn open(data_dir: PathBuf, dirs: PlatformDirs) -> Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let settings_path = data_dir.join("settings.json");
-        let mut settings: Settings = read_json(&settings_path)?.unwrap_or_default();
+        let mut settings: Settings = read_json_or_default(&settings_path)?;
         if settings.library_dir.trim().is_empty() {
             settings.library_dir = dirs.default_library_dir().to_string_lossy().to_string();
         }
-        fs::create_dir_all(expand_tilde(&settings.library_dir, &dirs.home))?;
-        let events: Vec<ActivityEvent> =
-            read_json(&data_dir.join("events.json"))?.unwrap_or_default();
+        let events: Vec<ActivityEvent> = read_json_or_default(&data_dir.join("events.json"))?;
         let update_checks: Vec<UpdateCheck> =
-            read_json(&data_dir.join("update_checks.json"))?.unwrap_or_default();
+            read_json_or_default(&data_dir.join("update_checks.json"))?;
         let manager = Self {
             data_dir,
             dirs,
@@ -61,7 +65,14 @@ impl Manager {
             children: HashMap::new(),
         };
         manager.save_settings()?;
-        updates::recover(&manager.library_dir())?;
+        let library = manager.library_dir();
+        // Later on a missing folder is reported instead: its drive may be unplugged.
+        if !manager.settings.setup_done {
+            fs::create_dir_all(&library)?;
+        }
+        if library.is_dir() {
+            updates::recover(&library)?;
+        }
         Ok(manager)
     }
 
@@ -104,6 +115,9 @@ impl Manager {
         app_name: &str,
         message: impl Into<String>,
     ) {
+        if !self.settings.statistics {
+            return;
+        }
         self.events.insert(
             0,
             ActivityEvent {
@@ -115,7 +129,7 @@ impl Manager {
                 timestamp: now_rfc3339(),
             },
         );
-        self.events.truncate(500);
+        self.events.truncate(MAX_EVENTS);
     }
 
     fn is_running(&mut self, app_id: &str) -> bool {
@@ -184,9 +198,8 @@ impl Manager {
                     manifest.id = name;
                     apps.push((manifest, entry.path()));
                 }
-                Ok(None) => {}
-                // One broken manifest must not hide the rest of the library.
-                Err(_) => continue,
+                // A damaged manifest is offered for setup again. It must not hide other apps.
+                _ => unmanaged.push(entry.path().to_string_lossy().to_string()),
             }
         }
         unmanaged.sort();
@@ -248,6 +261,7 @@ impl Manager {
             .count();
         let library = LibrarySummary {
             path: self.library_dir().to_string_lossy().to_string(),
+            missing: !self.library_dir().is_dir(),
             app_count: views.len(),
             hidden_count,
             total_bytes,
@@ -271,7 +285,7 @@ impl Manager {
 
     pub fn inspect_source(&self, path: &str) -> Result<SourceInspection> {
         let mut found = inspect_source(path, &self.dirs)?;
-        let library = fs::canonicalize(self.library_dir())?;
+        let library = fs::canonicalize(self.library_dir()).unwrap_or_default();
         let source = Path::new(&found.source_dir);
         found.in_library = source.is_dir() && source.parent() == Some(library.as_path());
         Ok(found)
@@ -310,7 +324,7 @@ impl Manager {
             ))
         })?;
         let single_file = source_dir.is_file();
-        if source_dir.join(".contained").join("app.json").is_file() {
+        if storage::is_managed(&source_dir) {
             return Err(Error::msg(
                 "This folder is already part of a Contained library",
             ));
@@ -535,10 +549,11 @@ impl Manager {
             .entry(app_id.to_string())
             .or_default()
             .push(child);
-        let now = now_rfc3339();
-        manifest.launch_count += 1;
-        manifest.last_launched_at = Some(now);
-        write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+        if self.settings.statistics {
+            manifest.launch_count += 1;
+            manifest.last_launched_at = Some(now_rfc3339());
+            write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+        }
         self.push_event(
             "launched",
             Some(app_id),
@@ -788,18 +803,14 @@ impl Manager {
             }
             fs::create_dir_all(&expanded)?;
             updates::recover(&expanded)?;
+            if !self.settings.setup_done && expanded != self.library_dir() {
+                // Only removes the default folder while it is still empty.
+                let _ = fs::remove_dir(self.library_dir());
+            }
             self.settings.library_dir = expanded.to_string_lossy().to_string();
         }
         if let Some(theme) = patch.theme {
-            let trimmed = theme.trim();
-            if trimmed.is_empty()
-                || !trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-            {
-                return Err(Error::msg("Invalid theme id"));
-            }
-            self.settings.theme = trimmed.to_string();
+            self.settings.theme = simple_id(&theme)?;
         }
         if let Some(accent) = patch.accent {
             let trimmed = accent.trim();
@@ -812,14 +823,222 @@ impl Manager {
         if let Some(auto) = patch.auto_check_updates {
             self.settings.auto_check_updates = auto;
         }
+        if let Some(language) = patch.language {
+            self.settings.language = match language.trim() {
+                "" => None,
+                language => Some(simple_id(language)?),
+            };
+        }
+        if let Some(grid) = patch.grid {
+            self.settings.grid = grid;
+        }
+        if let Some(statistics) = patch.statistics {
+            self.settings.statistics = statistics;
+        }
+        if let Some(done) = patch.setup_done {
+            self.settings.setup_done = done;
+        }
         self.save_settings()?;
         Ok(self.settings.clone())
     }
 
-    pub fn clear_events(&mut self) -> Result<()> {
+    /// Forgets activity, launch counts and last launches.
+    pub fn clear_history(&mut self) -> Result<()> {
+        for (mut manifest, folder) in self.load_apps()?.0 {
+            if manifest.launch_count > 0 || manifest.last_launched_at.is_some() {
+                manifest.launch_count = 0;
+                manifest.last_launched_at = None;
+                write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+            }
+        }
         self.events.clear();
         self.save_events()
     }
+
+    pub fn export(&self, path: &Path) -> Result<()> {
+        write_json(
+            path,
+            &Backup {
+                app: "Contained".into(),
+                format_version: BACKUP_VERSION,
+                exported_at: now_rfc3339(),
+                settings: self.settings.clone(),
+                apps: self
+                    .load_apps()?
+                    .0
+                    .into_iter()
+                    .map(|(app, _)| app)
+                    .collect(),
+                events: self.events.clone(),
+            },
+        )
+    }
+
+    /// Restores app details and history. `replace` also takes over the settings and drops
+    /// the current history. The library folder and installed files stay as they are.
+    pub fn import(&mut self, path: &Path, replace: bool) -> Result<ImportReport> {
+        let backup = read_backup(path)?;
+        let library = self.library_dir();
+        let (installed, _) = self.load_apps()?;
+        let mut writes: Vec<(PathBuf, AppManifest)> = Vec::new();
+        let mut missing = Vec::new();
+        for saved in backup.apps {
+            let current = installed
+                .iter()
+                .find(|(app, _)| app.id == saved.id)
+                .or_else(|| installed.iter().find(|(app, _)| app.name == saved.name));
+            if let Some((app, folder)) = current {
+                let merged = AppManifest {
+                    // These describe the files on disk, which a backup does not change.
+                    id: app.id.clone(),
+                    version: app.version.clone(),
+                    executable: app.executable.clone(),
+                    updated_at: app.updated_at.clone(),
+                    launch_count: saved.launch_count.max(app.launch_count),
+                    last_launched_at: saved
+                        .last_launched_at
+                        .clone()
+                        .max(app.last_launched_at.clone()),
+                    ..saved
+                };
+                writes.push((folder.clone(), merged));
+            } else if library.join(&saved.id).join(&saved.executable).is_file() {
+                writes.push((library.join(&saved.id), saved));
+            } else {
+                missing.push(MissingApp {
+                    name: saved.name,
+                    update_source: saved.update_source,
+                });
+            }
+        }
+
+        // All or nothing: undo earlier writes when a later one fails.
+        for (done, (folder, app)) in writes.iter().enumerate() {
+            if let Err(err) = write_json(&folder.join(".contained").join("app.json"), app) {
+                for (app, folder) in &installed {
+                    if writes[..done].iter().any(|(written, _)| written == folder) {
+                        let _ = write_json(&folder.join(".contained").join("app.json"), app);
+                    }
+                }
+                return Err(err);
+            }
+        }
+        if replace {
+            self.settings = Settings {
+                library_dir: self.settings.library_dir.clone(),
+                setup_done: true,
+                ..backup.settings
+            };
+            self.save_settings()?;
+            self.events.clear();
+        }
+        for event in backup.events {
+            if !self.events.iter().any(|known| known.id == event.id) {
+                self.events.push(event);
+            }
+        }
+        self.events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        self.events.truncate(MAX_EVENTS);
+        self.save_events()?;
+        Ok(ImportReport {
+            restored: writes.len(),
+            missing,
+        })
+    }
+
+    /// Returns to the first start. Apps and their data stay in the library folder.
+    pub fn reset(&mut self) -> Result<()> {
+        for name in [
+            "settings.json",
+            "events.json",
+            "update_checks.json",
+            SELF_UPDATE,
+            CHANGELOG,
+        ] {
+            remove_path(&self.data_dir.join(name))?;
+        }
+        *self = Self::open(self.data_dir.clone(), self.dirs.clone())?;
+        Ok(())
+    }
+
+    /// The last check for a new Contained, if it is less than a day old.
+    pub fn recent_self_check(&self) -> Option<UpdateCheck> {
+        let check: UpdateCheck = read_json(&self.data_dir.join(SELF_UPDATE)).ok()??;
+        let age = chrono::Utc::now()
+            - chrono::DateTime::parse_from_rfc3339(&check.checked_at)
+                .ok()?
+                .to_utc();
+        (age < chrono::Duration::days(1)).then_some(check)
+    }
+
+    pub fn store_self_check(&self, check: &UpdateCheck) -> Result<()> {
+        write_json(&self.data_dir.join(SELF_UPDATE), check)
+    }
+
+    /// Release notes from the last time they could be loaded.
+    pub fn cached_changelog(&self) -> Vec<ReleaseNotes> {
+        read_json_or_default(&self.data_dir.join(CHANGELOG)).unwrap_or_default()
+    }
+
+    pub fn store_changelog(&self, releases: &[ReleaseNotes]) -> Result<()> {
+        write_json(&self.data_dir.join(CHANGELOG), &releases)
+    }
+}
+
+/// Reads a backup as untrusted input: every field is checked before anything changes.
+fn read_backup(path: &Path) -> Result<Backup> {
+    let invalid = || Error::msg("This file is not a Contained backup");
+    if fs::metadata(path)?.len() > 10 * 1024 * 1024 {
+        return Err(invalid());
+    }
+    let raw: serde_json::Value = serde_json::from_slice(&fs::read(path)?).map_err(|_| invalid())?;
+    if raw["app"] != "Contained" {
+        return Err(invalid());
+    }
+    if raw["formatVersion"].as_u64().unwrap_or(0) > u64::from(BACKUP_VERSION) {
+        return Err(Error::msg(
+            "This backup comes from a newer version of Contained. Update Contained first.",
+        ));
+    }
+    let mut backup: Backup = serde_json::from_value(raw).map_err(|_| invalid())?;
+    for app in &mut backup.apps {
+        validate_app_id(&app.id)?;
+        app.executable = normalize_rel_path(&app.executable).map_err(Error::msg)?;
+        app.data_paths = normalize_data_paths(&app.data_paths).map_err(Error::msg)?;
+        app.color = normalize_color(&app.color)?;
+        app.icon = default_icon(&app.icon);
+        app.update_source = app
+            .update_source
+            .take()
+            .map(normalize_update_source)
+            .transpose()?;
+    }
+    backup.settings.theme = simple_id(&backup.settings.theme)?;
+    backup.settings.accent = backup
+        .settings
+        .accent
+        .as_deref()
+        .map(normalize_color)
+        .transpose()?;
+    backup.settings.language = backup
+        .settings
+        .language
+        .as_deref()
+        .map(simple_id)
+        .transpose()?;
+    Ok(backup)
+}
+
+fn simple_id(raw: &str) -> Result<String> {
+    let id = raw.trim();
+    if id.is_empty()
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(Error::msg(format!("Invalid setting '{id}'")));
+    }
+    Ok(id.to_string())
 }
 
 fn default_category(raw: &str) -> String {
@@ -1357,6 +1576,7 @@ mod tests {
                 theme: Some("nord".into()),
                 accent: Some("#ff00aa".into()),
                 auto_check_updates: Some(false),
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(updated.theme, "nord");
@@ -1703,5 +1923,116 @@ mod tests {
             .status()
             .unwrap()
             .success());
+    }
+
+    #[test]
+    fn disabled_statistics_record_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        manager
+            .update_settings(SettingsPatch {
+                statistics: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        add_sample(&mut manager, tmp.path(), "Quiet");
+        #[cfg(unix)]
+        assert_eq!(
+            manager.launch_app("quiet").unwrap().manifest.launch_count,
+            0
+        );
+        let boot = manager.bootstrap().unwrap();
+        assert!(boot.events.is_empty() && boot.apps[0].manifest.last_launched_at.is_none());
+    }
+
+    #[test]
+    fn backup_survives_a_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        add_sample(&mut manager, tmp.path(), "Kept");
+        add_sample(&mut manager, tmp.path(), "Gone");
+        manager
+            .update_settings(SettingsPatch {
+                theme: Some("ember".into()),
+                language: Some("es".into()),
+                setup_done: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        let before = manager.bootstrap().unwrap();
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+
+        manager.delete_app("gone", &[]).unwrap();
+        manager.reset().unwrap();
+        let fresh = manager.bootstrap().unwrap();
+        assert!(
+            !fresh.settings.setup_done
+                && fresh.events.is_empty()
+                && fresh.settings.theme != "ember"
+        );
+        // Resetting keeps installed apps. Lose the details to prove they come back.
+        fs::remove_dir_all(manager.library_dir().join("kept/.contained")).unwrap();
+
+        let report = manager.import(&file, true).unwrap();
+        assert_eq!((report.restored, report.missing.len()), (1, 1));
+        assert_eq!(report.missing[0].name, "Gone");
+        let after = manager.bootstrap().unwrap();
+        assert_eq!(after.settings, before.settings);
+        assert_eq!(after.apps[0].manifest.category, "Utilities");
+        assert_eq!(after.events.len(), before.events.len());
+    }
+
+    #[test]
+    fn bad_backups_change_nothing() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        add_sample(&mut manager, tmp.path(), "Safe");
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        let good = fs::read_to_string(&file).unwrap();
+        for bad in [
+            "{ not json".to_string(),
+            good.replace("\"Contained\"", "\"Other\""),
+            good.replace("\"formatVersion\": 1", "\"formatVersion\": 2"),
+            good.replace("bin/app", "../../outside"),
+            good.replace("\"id\": \"safe\"", "\"id\": \"../safe\""),
+        ] {
+            assert_ne!(bad, good);
+            fs::write(&file, bad).unwrap();
+            assert!(manager.import(&file, true).is_err());
+        }
+        assert_eq!(
+            manager.bootstrap().unwrap().apps[0].manifest.executable,
+            "bin/app"
+        );
+    }
+
+    #[test]
+    fn damaged_files_and_missing_drives_do_not_block_the_start() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let app = add_sample(&mut manager, tmp.path(), "Broken");
+        manager
+            .update_settings(SettingsPatch {
+                setup_done: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        fs::write(tmp.path().join("data/events.json"), "[{").unwrap();
+        fs::write(Path::new(&app.folder_path).join(".contained/app.json"), "{").unwrap();
+        let manager = make_manager(tmp.path());
+        assert!(tmp.path().join("data/events.json.broken").is_file());
+        assert_eq!(manager.bootstrap().unwrap().unmanaged.len(), 1);
+        assert!(
+            !manager
+                .inspect_source(&app.folder_path)
+                .unwrap()
+                .already_managed
+        );
+
+        fs::rename(manager.library_dir(), tmp.path().join("unplugged")).unwrap();
+        let boot = make_manager(tmp.path()).bootstrap().unwrap();
+        assert!(boot.library.missing && boot.apps.is_empty());
     }
 }

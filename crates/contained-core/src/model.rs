@@ -19,6 +19,18 @@ pub struct Settings {
     pub accent: Option<String>,
     #[serde(default = "default_true")]
     pub auto_check_updates: bool,
+    /// Interface language. `None` follows the system.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Shows the library as tiles instead of a list.
+    #[serde(default)]
+    pub grid: bool,
+    /// Records launches and activity on this computer.
+    #[serde(default = "default_true")]
+    pub statistics: bool,
+    /// Settings files from before the setup page count as set up.
+    #[serde(default = "default_true")]
+    pub setup_done: bool,
 }
 
 fn default_theme() -> String {
@@ -36,6 +48,10 @@ impl Default for Settings {
             theme: default_theme(),
             accent: None,
             auto_check_updates: true,
+            language: None,
+            grid: false,
+            statistics: true,
+            setup_done: false,
         }
     }
 }
@@ -52,6 +68,15 @@ pub struct SettingsPatch {
     pub accent: Option<String>,
     #[serde(default)]
     pub auto_check_updates: Option<bool>,
+    /// An empty string follows the system language again.
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub grid: Option<bool>,
+    #[serde(default)]
+    pub statistics: Option<bool>,
+    #[serde(default)]
+    pub setup_done: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -218,6 +243,8 @@ pub struct AppView {
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySummary {
     pub path: String,
+    /// The folder is gone, for example on an unplugged drive.
+    pub missing: bool,
     pub app_count: usize,
     pub hidden_count: usize,
     pub total_bytes: u64,
@@ -341,4 +368,40 @@ pub struct AssetChoice {
     pub size: Option<u64>,
     /// Filter that keeps matching this asset in later versions.
     pub filter: String,
+}
+
+/// Settings, app details and history in one file. App files are not part of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Backup {
+    pub app: String,
+    pub format_version: u32,
+    pub exported_at: String,
+    pub settings: Settings,
+    pub apps: Vec<AppManifest>,
+    pub events: Vec<ActivityEvent>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportReport {
+    pub restored: usize,
+    /// Apps in the backup that are not installed here.
+    pub missing: Vec<MissingApp>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MissingApp {
+    pub name: String,
+    pub update_source: Option<UpdateSource>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseNotes {
+    pub version: String,
+    pub published_at: Option<String>,
+    pub notes: Option<String>,
+    pub url: Option<String>,
 }

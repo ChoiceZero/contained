@@ -1,0 +1,140 @@
+name: Build and publish
+
+# Shared by release.yml and prerelease.yml, so both ship the same build.
+on:
+  workflow_call:
+    inputs:
+      channel:
+        type: string
+        required: true
+      bump:
+        type: string
+        default: patch
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      previous: ${{ steps.plan.outputs.previous }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      skip: ${{ steps.plan.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # all tags and history
+      - id: plan
+        env:
+          CHANNEL: ${{ inputs.channel }}
+          BUMP: ${{ inputs.bump }}
+        run: python3 .github/scripts/release.py plan --channel "$CHANNEL" --bump "$BUMP" | tee -a "$GITHUB_OUTPUT"
+
+  ci:
+    needs: plan
+    if: needs.plan.outputs.skip != 'true'
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [plan, ci]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    strategy:
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-24.04, bundles: "deb,appimage" }
+          - { name: windows-x64, os: windows-latest, bundles: nsis }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 22, cache: npm }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev librsvg2-dev patchelf xdg-utils
+      - run: npm ci
+      # Windows signing stays off until the repository variable WINDOWS_SIGN_COMMAND exists. See Signing in the README.
+      - name: Stamp version and build
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          BUNDLES: ${{ matrix.bundles }}
+          SIGN_COMMAND: ${{ runner.os == 'Windows' && vars.WINDOWS_SIGN_COMMAND || '' }}
+          WINDOWS_SIGN_TOKEN: ${{ runner.os == 'Windows' && secrets.WINDOWS_SIGN_TOKEN || '' }}
+        run: |
+          node -e '
+            const { VERSION: version, SIGN_COMMAND: signCommand } = process.env;
+            const bundle = signCommand ? { bundle: { windows: { signCommand } } } : {};
+            require("node:fs").writeFileSync("release.conf.json", JSON.stringify({ version, ...bundle }));
+          '
+          npx tauri build --bundles "$BUNDLES" --config release.conf.json
+      - name: Collect files
+        shell: bash
+        env:
+          NAME: contained-${{ needs.plan.outputs.version }}-${{ matrix.name }}
+        run: |
+          mkdir release-files
+          cd target/release/bundle
+          for file in */*.AppImage */*.deb */*-setup.exe; do
+            [ -f "$file" ] || continue
+            suffix=".${file##*.}"
+            cp "$file" "$GITHUB_WORKSPACE/release-files/$NAME${suffix/.exe/-setup.exe}"
+          done
+          ls -l "$GITHUB_WORKSPACE/release-files"
+      - name: Verify the Windows signature
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGN_COMMAND: ${{ vars.WINDOWS_SIGN_COMMAND }}
+        run: |
+          if (-not $env:SIGN_COMMAND) {
+            Write-Output "::warning::WINDOWS_SIGN_COMMAND is not set, so the installer is not signed. Windows will warn users."
+            exit 0
+          }
+          foreach ($file in @("target/release/contained.exe") + (Get-ChildItem release-files/*.exe)) {
+            $signature = Get-AuthenticodeSignature $file
+            if ($signature.Status -ne "Valid") { throw "$file is not signed: $($signature.StatusMessage)" }
+          }
+      # Proves which commit and workflow built a file. GitHub offers this for public repositories only.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest@v4
+        with:
+          subject-path: release-files/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.name }}
+          path: release-files/
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      PREVIOUS: ${{ needs.plan.outputs.previous }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-files
+          merge-multiple: true # file names must differ between matrix builds
+      - name: Publish
+        run: |
+          python3 .github/scripts/release.py notes --tag "$TAG" --previous "$PREVIOUS" > "$RUNNER_TEMP/notes.md"
+          mapfile -d '' files < <(find release-files -type f -print0)
+          gh release create "$TAG" "${files[@]}" --target "$GITHUB_SHA" --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$PRERELEASE"

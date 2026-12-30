@@ -1,0 +1,40 @@
+name: Bug report
+description: Something in Contained does not work
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Issues are public. Leave out personal folder names, tokens and other private details.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Choose ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+  - type: input
+    id: version
+    attributes:
+      label: Contained version
+      description: Shown under About.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Windows 11, Ubuntu 24.04
+    validations:
+      required: true

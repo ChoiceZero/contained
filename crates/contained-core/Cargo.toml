@@ -1,6 +1,6 @@
 [package]
 name = "contained-core"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2021"
 description = "Portable app library, storage inspection and update engine for Contained"
 license = "MIT"

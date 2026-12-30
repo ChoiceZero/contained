@@ -1,7 +1,8 @@
+import type { Key } from './i18n';
+
 export interface ThemeMeta {
   id: string;
   name: string;
-  description: string;
   kind: 'dark' | 'light';
   swatch: [string, string, string];
 }
@@ -10,47 +11,42 @@ export const THEMES: ThemeMeta[] = [
   {
     id: 'midnight',
     name: 'Midnight',
-    description: 'Deep neutral dark with a soft violet accent',
     kind: 'dark',
     swatch: ['#0d0e11', '#6e6ade', '#e8e9ed'],
   },
   {
     id: 'graphite',
     name: 'Graphite',
-    description: 'Low-contrast monochrome for long sessions',
     kind: 'dark',
     swatch: ['#121212', '#d4d4d8', '#f4f4f5'],
   },
   {
     id: 'fjord',
     name: 'Fjord',
-    description: 'Cool blue-black with arctic highlights',
     kind: 'dark',
     swatch: ['#0f1722', '#38bdf8', '#e2e8f0'],
   },
   {
     id: 'ember',
     name: 'Ember',
-    description: 'Warm charcoal and copper for late nights',
     kind: 'dark',
     swatch: ['#171210', '#f97316', '#f5ebe6'],
   },
   {
     id: 'daylight',
     name: 'Daylight',
-    description: 'Crisp paper-white theme for bright rooms',
     kind: 'light',
     swatch: ['#f7f7f8', '#5b5bd6', '#1c1d21'],
   },
 ];
 
-export const ACCENT_SWATCHES: Array<{ name: string; value: string }> = [
-  { name: 'Violet', value: '#6e6ade' },
-  { name: 'Blue', value: '#3b82f6' },
-  { name: 'Teal', value: '#14b8a6' },
-  { name: 'Green', value: '#22c55e' },
-  { name: 'Amber', value: '#f59e0b' },
-  { name: 'Rose', value: '#f43f5e' },
+export const ACCENT_SWATCHES: Array<{ name: Key; value: string }> = [
+  { name: 'color.violet', value: '#6e6ade' },
+  { name: 'color.blue', value: '#3b82f6' },
+  { name: 'color.teal', value: '#14b8a6' },
+  { name: 'color.green', value: '#22c55e' },
+  { name: 'color.amber', value: '#f59e0b' },
+  { name: 'color.rose', value: '#f43f5e' },
 ];
 
 function hexToRgb(hex: string): [number, number, number] | null {

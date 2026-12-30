@@ -4,13 +4,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call: # the release workflows run these checks first
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # When a release workflow calls this file, github.workflow is the caller's name.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   static-analysis:
@@ -34,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -53,19 +55,21 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev webkit2gtk-driver xvfb
       - run: npm ci
       - run: npx tauri build --debug --no-bundle
-      - run: xvfb-run -s "-screen 0 1180x760x24" dbus-run-session -- node e2e/run.mjs screenshots
+      - run: xvfb-run -s "-screen 0 1180x760x24" dbus-run-session -- node e2e/library.mjs screenshots
+      - run: xvfb-run -s "-screen 0 1180x760x24" dbus-run-session -- node e2e/settings.mjs screenshots
       - uses: actions/upload-artifact@v7
         if: always()
         with: { name: screenshots, path: screenshots, if-no-files-found: ignore }
 
   bundle:
+    # A release builds its own bundles.
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: ubuntu-24.04, bundles: "deb,appimage" }
           - { os: windows-latest, bundles: nsis }
-          - { os: macos-latest, bundles: dmg }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7

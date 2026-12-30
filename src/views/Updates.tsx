@@ -1,7 +1,8 @@
 import { ExternalLink, RefreshCw } from 'lucide-react';
 import { backend } from '../lib/backend';
-import { formatBytes, formatDate, plural, relativeTime } from '../lib/format';
-import { AppIcon, Empty, Header, ProgressBar, type Shell } from '../ui';
+import { formatBytes, formatDate, relativeTime } from '../lib/format';
+import { t, translateMessage } from '../lib/i18n';
+import { AppIcon, Empty, Header, Markdown, ProgressBar, type Shell } from '../ui';
 
 export function Updates({ shell }: { shell: Shell }) {
   const { apps } = shell.data;
@@ -10,17 +11,17 @@ export function Updates({ shell }: { shell: Shell }) {
   const rest = tracked.filter((app) => !app.update?.available);
   const lastCheck = tracked.map((app) => app.update?.checkedAt ?? '').sort().pop();
   const update = (id: string, name: string) =>
-    shell.run(id, 'Updating', () => backend.installUpdate(id), `Updated ${name}`);
+    shell.run(id, t('busy.updating'), () => backend.installUpdate(id), t('updated', { name }));
 
   return (
     <>
-      <Header title="Updates" count={ready.length}>
-        {lastCheck && <span className="muted">Checked {relativeTime(lastCheck).toLowerCase()}</span>}
+      <Header title={t('nav.updates')} count={ready.length}>
+        {lastCheck && <span className="muted">{t('updates.checked', { time: relativeTime(lastCheck) })}</span>}
         <button
           disabled={!!shell.busy.check || tracked.length === 0}
-          onClick={() => void shell.run('check', 'Checking for updates', () => backend.checkUpdates(null))}
+          onClick={() => void shell.run('check', t('busy.checking'), () => backend.checkUpdates(null))}
         >
-          <RefreshCw size={13} /> {shell.busy.check ? 'Checking' : 'Check now'}
+          <RefreshCw size={13} /> {t('updates.check')}
         </button>
         {ready.length > 1 && (
           <button
@@ -30,19 +31,19 @@ export function Updates({ shell }: { shell: Shell }) {
               for (const app of ready) await update(app.id, app.name);
             }}
           >
-            Update all
+            {t('updates.all')}
           </button>
         )}
       </Header>
       <div className="scroll page">
         {tracked.length === 0 && (
           <Empty
-            title="No update sources"
-            text="Apps installed from a release page update here. You can also set a source when you edit an app."
+            title={t('updates.noneTitle')}
+            text={t('updates.noneText')}
           />
         )}
         {tracked.length > 0 && ready.length === 0 && (
-          <Empty title="Everything is up to date" text={`${plural(tracked.length, 'app')} with an update source.`} />
+          <Empty title={t('updates.doneTitle')} text={t('updates.doneText', { count: tracked.length })} />
         )}
         {ready.map((app) => {
           const check = app.update!;
@@ -53,43 +54,49 @@ export function Updates({ shell }: { shell: Shell }) {
                 <div className="grow">
                   <h2>{app.name}</h2>
                   <span className="muted">
-                    <span className="mono">{app.version}</span> to <span className="mono">{check.latestVersion}</span>
-                    {check.publishedAt && `, released ${formatDate(check.publishedAt)}`}
-                    {check.assetSize != null && `, ${formatBytes(check.assetSize)}`}
+                    {[
+                      t('updates.fromTo', { from: app.version, to: check.latestVersion! }),
+                      check.publishedAt && t('released', { date: formatDate(check.publishedAt) }),
+                      check.assetSize != null && formatBytes(check.assetSize),
+                    ]
+                      .filter(Boolean)
+                      .join(', ')}
                   </span>
                 </div>
-                {check.prerelease && <span className="chip">Prerelease</span>}
+                {check.prerelease && <span className="chip">{t('prerelease')}</span>}
                 <button
                   className="primary"
                   disabled={!!shell.busy[app.id]}
                   onClick={() => void update(app.id, app.name)}
                 >
-                  {shell.busy[app.id] ?? 'Update'}
+                  {shell.busy[app.id] ?? t('update')}
                 </button>
               </div>
               {shell.progress[app.id] && <ProgressBar progress={shell.progress[app.id]} />}
               {check.notes && (
                 <details>
-                  <summary>Release notes</summary>
-                  <pre>{check.notes}</pre>
+                  <summary>{t('releaseNotes')}</summary>
+                  <Markdown text={check.notes} />
                 </details>
               )}
               {check.releaseUrl && (
                 <button className="link" onClick={() => void backend.openUrl(check.releaseUrl!).catch(shell.fail)}>
-                  Release page <ExternalLink size={11} />
+                  {t('releasePage')} <ExternalLink size={11} />
                 </button>
               )}
             </article>
           );
         })}
-        {rest.length > 0 && <h2 className="group">Other tracked apps</h2>}
+        {rest.length > 0 && <h2 className="group">{t('updates.others')}</h2>}
         {rest.map((app) => (
           <div key={app.id} className="row static">
             <AppIcon app={app} size={22} />
             <span className="row-name">{app.name}</span>
             <span className="muted mono">{app.version}</span>
             <span className={app.update?.error ? 'row-meta wrap danger' : 'row-meta'}>
-              {app.update?.error ?? (app.update ? 'Up to date' : 'Not checked yet')}
+              {app.update?.error
+                ? translateMessage(app.update.error)
+                : t(app.update ? 'updates.upToDate' : 'updates.notChecked')}
             </span>
           </div>
         ))}

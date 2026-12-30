@@ -7,6 +7,10 @@ export interface Settings {
   theme: string;
   accent: string | null;
   autoCheckUpdates: boolean;
+  language: string | null;
+  grid: boolean;
+  statistics: boolean;
+  setupDone: boolean;
 }
 
 export interface SettingsPatch {
@@ -14,6 +18,10 @@ export interface SettingsPatch {
   theme?: string;
   accent?: string;
   autoCheckUpdates?: boolean;
+  language?: string;
+  grid?: boolean;
+  statistics?: boolean;
+  setupDone?: boolean;
 }
 
 export type StorageKind = 'install' | 'metadata' | 'inFolder' | 'outside';
@@ -95,6 +103,7 @@ export interface ActivityEvent {
 
 export interface LibrarySummary {
   path: string;
+  missing: boolean;
   appCount: number;
   hiddenCount: number;
   totalBytes: number;
@@ -208,4 +217,16 @@ export interface ReleasePreview {
   releaseUrl: string | null;
   selected: string | null;
   assets: AssetChoice[];
+}
+
+export interface ImportReport {
+  restored: number;
+  missing: { name: string; updateSource: UpdateSource | null }[];
+}
+
+export interface ReleaseNotes {
+  version: string;
+  publishedAt: string | null;
+  notes: string | null;
+  url: string | null;
 }
