@@ -57,26 +57,28 @@ fn files_run(arguments: &[Cow<str>], cwd: &Path) -> Vec<PathBuf> {
     // Letters that end an option when code or a module name follows it instead of a script.
     let inline: &[char] = match name {
         "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish" => &['c'],
-        "python" => &['c', 'm'],
+        "python" | "pypy" => &['c', 'm'],
         "perl" | "ruby" | "node" | "nodejs" | "lua" => &['e'],
         "java" | "mono" | "php" | "wine" => &[],
         _ => return files,
     };
+    let mut scripts: Vec<&str> = Vec::new();
     for argument in arguments.iter().filter(|argument| !argument.is_empty()) {
         if argument.starts_with('-') {
             if !argument.starts_with("--") && argument.ends_with(inline) {
+                // What came before were option values, unless a full path says otherwise.
+                scripts.retain(|script| script.starts_with('/'));
                 break;
             }
             continue;
         }
         // Options can take a value first, as in `python -X dev app.py`. The script is a file.
-        let file = cwd.join(&**argument);
-        let found = file.is_file();
-        files.push(file);
-        if found {
+        scripts.push(argument);
+        if cwd.join(&**argument).is_file() {
             break;
         }
     }
+    files.extend(scripts.into_iter().map(|script| cwd.join(script)));
     files
 }
 
@@ -129,11 +131,13 @@ mod tests {
         assert!(runs(&["./run.sh"]) && runs(&[&script]));
         assert!(runs(&["/bin/sh", &script]) && runs(&["/bin/sh", "-e", "run.sh"]));
         assert!(runs(&["python3.12", "-X", "dev", &script]));
+        assert!(runs(&["/usr/bin/pypy3", &script]) && runs(&["sh", &gone, "-c"]));
         assert!(runs(&["/bin/sh", &gone]) && runs(&["/bin/sh", &gone, "/bin/sh"]));
 
         assert!(!runs(&["sh"]) && !runs(&["-bash"]) && !runs(&[""]) && !runs(&[]));
         assert!(!runs(&["tail", "-f", &log]) && !runs(&["/usr/bin/vim", &script]));
         assert!(!runs(&["/bin/sh", "/bin/sh", &log]));
+        assert!(!runs(&["python3", "-W", "ignore", "-c", "import time"]));
         assert!(!runs(&["sh", "-c", "sleep 9"]) && !runs(&["python3", "-m", "http.server"]));
     }
 }

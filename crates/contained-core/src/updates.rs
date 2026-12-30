@@ -507,6 +507,29 @@ fn star_versions(name: &str, mut replace: impl FnMut(&str) -> bool) -> String {
     out + rest
 }
 
+/// Replaces the version itself, but not digits of a longer number or of a word like `win32`.
+fn star_tag(name: &str, version: &str) -> String {
+    let digit = |c: char| c.is_ascii_digit();
+    let plain = !version.contains('.');
+    let mut out = String::new();
+    let mut end = 0;
+    for (at, _) in name.match_indices(version) {
+        let (before, after) = (&name[..at], &name[at + version.len()..]);
+        let in_number = before.trim_end_matches('.').ends_with(digit)
+            || after.trim_start_matches('.').starts_with(digit);
+        let in_word = before
+            .trim_end_matches(['v', 'V'])
+            .ends_with(char::is_alphabetic)
+            || after.starts_with(char::is_alphabetic);
+        if !version.is_empty() && !in_number && !(plain && in_word) {
+            out.push_str(&name[end..at]);
+            out.push('*');
+            end = at + version.len();
+        }
+    }
+    out + &name[end..]
+}
+
 /// Files that differ only in another number, like `glibc2.17` and `glibc2.28`, keep that number.
 fn unique_filter(name: &str, version: &str, assets: &[GithubAsset]) -> String {
     let filter = filter_for(name);
@@ -516,7 +539,7 @@ fn unique_filter(name: &str, version: &str, assets: &[GithubAsset]) -> String {
         .filter(|asset| filter_for(&asset.name) == filter)
         .map(|asset| {
             let mut runs = Vec::new();
-            star_versions(&asset.name.replace(version, "*"), |run| {
+            star_versions(&star_tag(&asset.name, version), |run| {
                 runs.push(run.to_string());
                 true
             });
@@ -524,7 +547,7 @@ fn unique_filter(name: &str, version: &str, assets: &[GithubAsset]) -> String {
         })
         .collect();
     let mut index = 0;
-    star_versions(&name.replace(version, "*"), |run| {
+    star_versions(&star_tag(name, version), |run| {
         index += 1;
         shared
             .iter()
@@ -538,6 +561,7 @@ fn installable(name: &str) -> bool {
 
 fn select_asset<'a>(
     assets: &'a [GithubAsset],
+    version: &str,
     filter: Option<&str>,
     os: &str,
     arch: &str,
@@ -554,7 +578,10 @@ fn select_asset<'a>(
         })
         // `Tool-*.zip` also fits `Tool-1.0-portable.zip`, but it was made for `Tool-1.0.zip`.
         .max_by_key(|(score, asset)| {
-            let own = filter.is_some_and(|f| filter_for(&asset.name).eq_ignore_ascii_case(f));
+            let own = filter.is_some_and(|f| {
+                filter_for(&asset.name).eq_ignore_ascii_case(f)
+                    || unique_filter(&asset.name, version, assets).eq_ignore_ascii_case(f)
+            });
             (own, *score, Reverse(&asset.name))
         })
         .map(|(_, asset)| asset)
@@ -648,6 +675,7 @@ fn resolve_github(
     let latest_version = clean_version(&release.tag_name);
     let asset = select_asset(
         &release.assets,
+        &latest_version,
         hint,
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -1279,25 +1307,40 @@ mod tests {
 
     #[test]
     fn a_chosen_file_stays_chosen() {
-        let assets: Vec<GithubAsset> = [
-            "Tool-1.0.zip",
-            "Tool-1.0-portable.zip",
-            "Lib-1.0-glibc2.17.zip",
-            "Lib-1.0-glibc2.28.zip",
-        ]
-        .map(|name| GithubAsset {
-            name: name.into(),
-            browser_download_url: String::new(),
-            size: 0,
-            digest: None,
-        })
-        .into();
-        for asset in &assets {
-            for tag in ["1.0", "1.0.0"] {
-                let filter = unique_filter(&asset.name, tag, &assets);
-                let chosen = select_asset(&assets, Some(&filter), "linux", "x86_64").unwrap();
-                assert_eq!(chosen.name, asset.name, "{filter}");
-                assert!(!filter.contains("-1.0"), "{filter}");
+        let release = |names: &[&str], version: &str| -> Vec<GithubAsset> {
+            let asset = |name: &&str| GithubAsset {
+                name: name.replace('@', version),
+                browser_download_url: String::new(),
+                size: 0,
+                digest: None,
+            };
+            names.iter().map(asset).collect()
+        };
+        let names = [
+            "Tool-@.zip",
+            "Tool-@-portable.zip",
+            "Lib-@-glibc2.17.zip",
+            "Lib-@-glibc2.28.zip",
+            "App-v@-win32.zip",
+            "App-v@-win64.zip",
+        ];
+        // Tag and version in the file name, now and in the next release.
+        for (tag, file, next_tag, next_file) in [
+            ("1.0", "1.0", "1.1", "1.1"),
+            ("1.0.0", "1.0", "1.1.0", "1.1"),
+            ("1.0", "1.0.3", "1.1", "1.1.4"),
+            ("24", "24", "25", "25"),
+            ("32", "32", "33", "33"),
+            ("1.0-beta", "1.0-beta", "1.0-rc", "1.0-rc"),
+        ] {
+            let (now, next) = (release(&names, file), release(&names, next_file));
+            for (index, asset) in now.iter().enumerate() {
+                let filter = unique_filter(&asset.name, tag, &now);
+                for (assets, tag) in [(&now, tag), (&next, next_tag)] {
+                    let chosen =
+                        select_asset(assets, tag, Some(&filter), "linux", "x86_64").unwrap();
+                    assert_eq!(chosen.name, assets[index].name, "{filter}");
+                }
             }
         }
     }
@@ -1398,14 +1441,14 @@ mod tests {
                 digest: None,
             },
         ];
-        let chosen = select_asset(&assets, None, "linux", "x86_64").unwrap();
+        let chosen = select_asset(&assets, "1.0", None, "linux", "x86_64").unwrap();
         assert_eq!(chosen.name, "App-1.0.0-linux-x86_64.AppImage");
-        let hinted = select_asset(&assets, Some("windows"), "linux", "x86_64").unwrap();
+        let hinted = select_asset(&assets, "1.0", Some("windows"), "linux", "x86_64").unwrap();
         assert_eq!(hinted.name, "App-1.0.0-windows-x64.zip");
-        assert!(select_asset(&assets, Some("macos"), "linux", "x86_64").is_none());
+        assert!(select_asset(&assets, "1.0", Some("macos"), "linux", "x86_64").is_none());
         // Never fall back to a build for another system.
-        assert!(select_asset(&assets[..1], None, "linux", "x86_64").is_none());
-        assert!(select_asset(&assets[2..], None, "linux", "x86_64").is_none());
+        assert!(select_asset(&assets[..1], "1.0", None, "linux", "x86_64").is_none());
+        assert!(select_asset(&assets[2..], "1.0", None, "linux", "x86_64").is_none());
     }
 
     #[test]

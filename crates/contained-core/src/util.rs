@@ -100,6 +100,8 @@ pub fn validate_app_id(id: &str) -> Result<()> {
         || id.contains('/')
         || id.contains('\\')
         || id.contains("..")
+        // Windows reads `C:name` as a path on that drive.
+        || id.as_bytes().get(1) == Some(&b':')
     {
         return Err(Error::msg(format!("Invalid app id '{id}'")));
     }

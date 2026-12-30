@@ -351,7 +351,7 @@ impl Manager {
         }
 
         let now = now_rfc3339();
-        let manifest = AppManifest {
+        let mut manifest = AppManifest {
             id: String::new(),
             name,
             description: input.description.trim().to_string(),
@@ -378,7 +378,9 @@ impl Manager {
                 .to_string();
             validate_app_id(&id)?;
             ensure_own_executable(&source_dir, &manifest)?;
-            return self.register(&source_dir, &id, manifest);
+            manifest.id = id;
+            write_details(&source_dir, &manifest)?;
+            return Ok(self.added(manifest, &source_dir));
         }
         let staging = library.join(STAGING).join(new_id());
         let result = (|| {
@@ -394,7 +396,7 @@ impl Manager {
     }
 
     /// Moves finished content into the library under a free id.
-    fn move_in(&mut self, content: &Path, manifest: AppManifest) -> Result<AppView> {
+    fn move_in(&mut self, content: &Path, mut manifest: AppManifest) -> Result<AppView> {
         ensure_own_executable(content, &manifest)?;
         let library = self.library_dir();
         let base = if manifest.id.is_empty() {
@@ -408,23 +410,25 @@ impl Manager {
             id = format!("{base}-{counter}");
             counter += 1;
         }
-        let folder = library.join(&id);
+        manifest.id = id;
+        write_details(content, &manifest)?;
+        // Last, so a failed install leaves nothing behind in the library.
+        let folder = library.join(&manifest.id);
         fs::rename(content, &folder)?;
-        self.register(&folder, &id, manifest)
+        Ok(self.added(manifest, &folder))
     }
 
-    fn register(&mut self, folder: &Path, id: &str, mut manifest: AppManifest) -> Result<AppView> {
-        manifest.id = id.to_string();
-        make_executable(&folder.join(&manifest.executable))?;
-        write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+    fn added(&mut self, manifest: AppManifest, folder: &Path) -> AppView {
         self.push_event(
             "installed",
-            Some(id),
+            Some(&manifest.id),
             &manifest.name,
             format!("Added {} to the library", manifest.name),
         );
-        self.save_events()?;
-        Ok(self.app_view(manifest, folder))
+        // The app is installed. An error here would invite a second install, and the next
+        // change saves the history again.
+        let _ = self.save_events();
+        self.app_view(manifest, folder)
     }
 
     pub fn fetcher(&self) -> Fetcher {
@@ -986,7 +990,8 @@ impl Manager {
             match written {
                 Ok(before) => undo.push((file, before)),
                 Err(err) => {
-                    for (file, before) in undo {
+                    // Newest first: a backup can name the same app twice.
+                    for (file, before) in undo.into_iter().rev() {
                         let _ = match before {
                             Some(bytes) => atomic_write(&file, &bytes),
                             None => remove_path(&file),
@@ -1057,6 +1062,11 @@ impl Manager {
 }
 
 /// The executable gets its permissions changed, so it must not be a link to someone else's file.
+fn write_details(folder: &Path, manifest: &AppManifest) -> Result<()> {
+    make_executable(&folder.join(&manifest.executable))?;
+    write_json(&folder.join(".contained").join("app.json"), manifest)
+}
+
 fn ensure_own_executable(folder: &Path, manifest: &AppManifest) -> Result<()> {
     if stays_inside(folder, &folder.join(&manifest.executable)) {
         Ok(())
@@ -1067,7 +1077,6 @@ fn ensure_own_executable(folder: &Path, manifest: &AppManifest) -> Result<()> {
     }
 }
 
-/// Reads a backup as untrusted input: every field is checked before anything changes.
 /// One app from a backup, to install it again.
 pub fn saved_app(path: &Path, id: &str) -> Result<(AppManifest, UpdateSource)> {
     let app = read_backup(path)?
@@ -1082,6 +1091,7 @@ pub fn saved_app(path: &Path, id: &str) -> Result<(AppManifest, UpdateSource)> {
     Ok((app, source))
 }
 
+/// Reads a backup as untrusted input: every field is checked before anything changes.
 fn read_backup(path: &Path) -> Result<Backup> {
     let invalid = || Error::msg("This file is not a Contained backup");
     if fs::metadata(path)?.len() > 10 * 1024 * 1024 {
@@ -2154,6 +2164,10 @@ mod tests {
 
         let missing = manager.import(&file, false).unwrap().missing;
         assert_eq!(missing.len(), 2);
+        // An installed app is not reported as failed when only the history cannot be saved.
+        let events = manager.events_path();
+        fs::remove_file(&events).unwrap();
+        fs::create_dir(&events).unwrap();
         for app in missing.iter().rev() {
             let (saved, source) = saved_app(&file, &app.id).unwrap();
             let dir = manager.library_dir().join(STAGING).join(&app.id);
@@ -2169,7 +2183,16 @@ mod tests {
             assert_eq!((app.launch_count, app.version.as_str()), (count, "9.0"));
             assert_eq!(app.executable, "tool.sh");
         }
+        fs::remove_dir(&events).unwrap();
         assert!(manager.import(&file, false).unwrap().missing.is_empty());
+    }
+
+    #[test]
+    fn an_app_id_cannot_leave_the_library() {
+        for id in ["C:escape", "../up", "a/b", "a\\b", ".hidden", ""] {
+            assert!(validate_app_id(id).is_err(), "{id}");
+        }
+        assert!(validate_app_id("Tool: Next").is_ok());
     }
 
     #[cfg(unix)]
@@ -2189,6 +2212,7 @@ mod tests {
         let apps = backup["apps"].as_array_mut().unwrap();
         apps.sort_by_key(|app| app["id"].to_string());
         apps[1]["category"] = "From the backup".into();
+        apps.insert(1, apps[1].clone());
         fs::write(&file, backup.to_string()).unwrap();
         let details = |id: &str| manager.library_dir().join(id).join(".contained/app.json");
         let (bare, changed) = (details("bare"), details("changed"));

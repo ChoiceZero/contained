@@ -187,14 +187,13 @@ async fn reinstall(
     library: State<'_, Library>,
     path: PathBuf,
     id: String,
-) -> Result<Bootstrap, String> {
+) -> Result<(), String> {
     blocking(library, move |library| {
         let (saved, source) = saved_app(&path, &id)?;
         let fetcher = lock(library)?.fetcher();
         let staged = fetcher.fetch("new", None, &source, &mut reporter(app))?;
-        let mut manager = lock(library)?;
-        manager.finish_install(&saved.name.clone(), source, Some(saved), staged)?;
-        manager.bootstrap()
+        lock(library)?.finish_install(&saved.name.clone(), source, Some(saved), staged)?;
+        Ok(())
     })
     .await
 }

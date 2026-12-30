@@ -280,13 +280,12 @@ function ReportDialog({
     // Busy with 'data' as a whole, so nobody clears the history that comes back with each app.
     await shell.run('data', t('data.importing'), async () => {
       for (const app of installable) {
-        const ok = await shell.run(
-          'new',
-          t('busy.installing'),
-          () => backend.reinstall(report.file, app.id),
-          t('installed', { name: app.name }),
-        );
-        if (ok) done.add(app.id);
+        const reinstall = async () => {
+          await backend.reinstall(report.file, app.id);
+          done.add(app.id); // Installed, even if the refresh below fails.
+          return backend.bootstrap();
+        };
+        await shell.run('new', t('busy.installing'), reinstall, t('installed', { name: app.name }));
       }
       return backend.bootstrap();
     });
