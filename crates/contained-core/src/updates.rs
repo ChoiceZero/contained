@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use reqwest::blocking::Client;
+use reqwest::redirect::Policy;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -17,7 +18,7 @@ use crate::model::{
 use crate::storage::{friendly_name, list_executables};
 use crate::util::{
     copy_path, list_files, make_executable, normalize_rel_path, now_rfc3339, read_json,
-    remove_path, sanitize_file_name, short_id, write_json,
+    remove_path, sanitize_file_name, short_id, stays_inside, write_json,
 };
 
 const USER_AGENT: &str = "Contained";
@@ -202,11 +203,12 @@ pub fn parse_github_repo(input: &str) -> Option<String> {
 
 /// Downloads end up being executed, so plain HTTP is only accepted from this machine.
 fn require_secure(url: &str) -> Result<()> {
-    let local = ["http://127.0.0.1", "http://localhost"].iter().any(|host| {
-        url.strip_prefix(host)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/']))
+    let secure = reqwest::Url::parse(url).is_ok_and(|url| match url.scheme() {
+        "https" => true,
+        "http" => matches!(url.host_str(), Some("127.0.0.1" | "localhost")),
+        _ => false,
     });
-    if url.starts_with("https://") || local {
+    if secure {
         Ok(())
     } else {
         Err(Error::msg("The URL must start with https://"))
@@ -250,6 +252,19 @@ fn is_checksum_asset(name: &str) -> bool {
     CHECKSUM_ASSET_NAMES.iter().any(|c| {
         lower == *c || lower.ends_with(&format!("-{c}")) || lower.ends_with(&format!("_{c}"))
     })
+}
+
+/// The checksum file for one asset: `<asset>.sha256`, or a list for the whole release.
+fn checksum_asset<'a>(assets: &'a [GithubAsset], selected: &str) -> Option<&'a GithubAsset> {
+    let sidecar = |asset: &&GithubAsset| {
+        [".sha256", ".sha256sum"]
+            .iter()
+            .any(|end| asset.name.eq_ignore_ascii_case(&format!("{selected}{end}")))
+    };
+    assets
+        .iter()
+        .find(sidecar)
+        .or_else(|| assets.iter().find(|asset| is_checksum_asset(&asset.name)))
 }
 
 fn is_disqualified_asset(name: &str) -> bool {
@@ -536,8 +551,18 @@ pub(crate) fn update_client() -> Client {
         .user_agent(USER_AGENT)
         .connect_timeout(std::time::Duration::from_secs(15))
         .timeout(std::time::Duration::from_secs(600))
+        .redirect(Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("too many redirects")
+            } else if let Err(err) = require_secure(attempt.url().as_str()) {
+                attempt.error(err)
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
-        .unwrap_or_else(|_| Client::new())
+        // The default client would follow redirects to plain HTTP.
+        .expect("the HTTP client needs a working TLS setup")
 }
 
 fn github_releases(client: &Client, repo: &str) -> Result<Vec<GithubRelease>> {
@@ -587,11 +612,6 @@ fn resolve_github(
         .sort_by(|a, b| compare_versions(&clean_version(&b.tag_name), &clean_version(&a.tag_name)));
     let release = eligible.remove(0);
     let latest_version = clean_version(&release.tag_name);
-    let checksum_url = release
-        .assets
-        .iter()
-        .find(|asset| is_checksum_asset(&asset.name))
-        .map(|asset| asset.browser_download_url.clone());
     let asset = select_asset(
         &release.assets,
         hint,
@@ -607,7 +627,8 @@ fn resolve_github(
             .as_deref()
             .and_then(|digest| digest.strip_prefix("sha256:"))
             .map(str::to_lowercase),
-        checksum_url,
+        checksum_url: checksum_asset(&release.assets, &selected.name)
+            .map(|asset| asset.browser_download_url.clone()),
     });
     let choices = release
         .assets
@@ -1091,10 +1112,14 @@ pub(crate) fn pick_executable(
     app_name: &str,
     previous: Option<&str>,
 ) -> Result<String> {
-    if let Some(previous) = previous.filter(|rel| content.join(rel).is_file()) {
+    // A link may point anywhere, and the chosen file is made executable.
+    let usable =
+        |rel: &str| content.join(rel).is_file() && stays_inside(content, &content.join(rel));
+    if let Some(previous) = previous.filter(|rel| usable(rel)) {
         return Ok(previous.to_string());
     }
-    let found = list_executables(content, app_name);
+    let mut found = list_executables(content, app_name);
+    found.retain(|exe| usable(&exe.path));
     let old_name = previous.and_then(|rel| rel.rsplit('/').next());
     found
         .iter()
@@ -1106,25 +1131,50 @@ pub(crate) fn pick_executable(
 
 /// Remembers which files a release shipped, so the next update can tell them from user files.
 pub(crate) fn record_shipped(content: &Path) -> Result<()> {
+    // Releases have no say in this folder. It could even be a link to another app's.
+    remove_path(&content.join(".contained"))?;
     write_json(&content.join(SHIPPED), &list_files(content))
 }
 
 /// Brings user files from the installed folder into the new release: every data path,
-/// plus any file the old release did not ship and the new one does not replace.
+/// plus any file the old release did not ship. The user's copy wins over a new release file.
 pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Result<()> {
+    let bring = |rel: &str| {
+        let target = new.join(rel);
+        if !target
+            .parent()
+            .is_some_and(|parent| stays_inside(new, parent))
+        {
+            return Err(Error::msg(format!(
+                "The release links '{rel}' to a place outside its own folder"
+            )));
+        }
+        remove_path(&target)?;
+        copy_path(&old.join(rel), &target)
+    };
     for rel in &manifest.data_paths {
         let rel = normalize_rel_path(rel).map_err(Error::msg)?;
         if fs::symlink_metadata(old.join(&rel)).is_ok() {
-            remove_path(&new.join(&rel))?;
-            copy_path(&old.join(&rel), &new.join(&rel))?;
+            bring(&rel)?;
         }
     }
-    // Apps added from a folder have no shipped list: keep everything but the old executable.
-    let shipped: HashSet<String> = read_json(&old.join(SHIPPED))?
-        .unwrap_or_else(|| HashSet::from([manifest.executable.clone()]));
+    let shipped: Option<HashSet<String>> = read_json(&old.join(SHIPPED))?;
     for rel in list_files(old) {
-        if !shipped.contains(&rel) && fs::symlink_metadata(new.join(&rel)).is_err() {
-            copy_path(&old.join(&rel), &new.join(&rel))?;
+        let release = fs::symlink_metadata(new.join(&rel));
+        let keep = match &shipped {
+            Some(shipped) if shipped.contains(&rel) => false,
+            Some(_) if release.as_ref().is_ok_and(|meta| meta.is_dir()) => {
+                return Err(Error::msg(format!(
+                    "The release has a folder where you have the file '{rel}'. Move the file first."
+                )))
+            }
+            Some(_) => true,
+            // Apps added from a folder have no list yet, so program files look like user files.
+            // Files with the same name come from the release, and the old executable goes.
+            None => release.is_err() && rel != manifest.executable,
+        };
+        if keep {
+            bring(&rel)?;
         }
     }
     Ok(())
@@ -1168,6 +1218,43 @@ pub(crate) fn swap_folders(folder: &Path, new: &Path, library: &Path) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_the_checksum_made_for_the_asset() {
+        let asset = |name: &str| GithubAsset {
+            name: name.into(),
+            browser_download_url: String::new(),
+            size: 0,
+            digest: None,
+        };
+        let mut assets = vec![asset("T-linux.zip"), asset("T-win.zip.sha256")];
+        assert!(checksum_asset(&assets, "T-linux.zip").is_none());
+        assets.push(asset("SHA256SUMS"));
+        assets.push(asset("T-linux.zip.sha256"));
+        let found = |name| checksum_asset(&assets, name).unwrap().name.as_str();
+        assert_eq!(found("T-linux.zip"), "T-linux.zip.sha256");
+        assert_eq!(found("T-mac.zip"), "SHA256SUMS");
+    }
+
+    #[test]
+    fn plain_http_is_only_allowed_on_this_computer() {
+        assert!(require_secure("https://example.test/a").is_ok());
+        assert!(require_secure("http://127.0.0.1:80/a").is_ok());
+        assert!(require_secure("http://example.test/a").is_err());
+        assert!(require_secure("http://localhost:80@example.test/a").is_err());
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let answer = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let _ = stream.read(&mut [0u8; 1024]);
+            stream
+                .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://example.test/\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        assert!(update_client().get(url).send().unwrap_err().is_redirect());
+        answer.join().unwrap();
+    }
 
     #[test]
     fn compares_numeric_and_prerelease_versions() {

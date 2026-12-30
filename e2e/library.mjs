@@ -18,7 +18,7 @@ await test(async () => {
   // Launch runs the executable inside its folder with its arguments.
   await click(button('Launch Obsidian'));
   await until('launch', () => readFileSync(join(library, 'obsidian/launched.txt'), 'utf8') === '--portable\n');
-  assert.equal(manifest('obsidian').launchCount, 17);
+  await until('launch count', () => manifest('obsidian').launchCount === 17);
 
   await click(nav('Updates'));
   await click("//article[1]//summary");

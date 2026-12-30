@@ -346,6 +346,12 @@
     "Unhid {0}": "{0} wieder eingeblendet",
     "Deleted {0} from the library": "{0} aus der Bibliothek gelöscht",
     "Cleared {0} data location(s) for {1}": "{1}: {0} Datenort(e) gelöscht",
-    "Updated {0} from v{1} to v{2}": "{0} von v{1} auf v{2} aktualisiert"
+    "Updated {0} from v{1} to v{2}": "{0} von v{1} auf v{2} aktualisiert",
+    "The latest release has no download for this system. Pick a file or set a file filter.": "Das neueste Release hat keinen Download für dieses System. Wähle eine Datei oder setze einen Dateifilter.",
+    "Already on the latest version (v{0})": "Die neueste Version ist bereits installiert (v{0})",
+    "The library folder changed during the download. Try again.": "Der Bibliotheksordner wurde während des Downloads geändert. Versuche es erneut.",
+    "The release links '{0}' to a place outside its own folder": "Das Release verknüpft „{0}“ mit einem Ort außerhalb seines eigenen Ordners",
+    "The release has a folder where you have the file '{0}'. Move the file first.": "Das Release hat einen Ordner, wo du die Datei „{0}“ hast. Verschiebe zuerst die Datei.",
+    "Contained is already open": "Contained ist bereits geöffnet"
   }
 }

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use contained_core::model::{
@@ -49,17 +50,21 @@ async fn bootstrap(app: AppHandle) -> Result<Bootstrap, String> {
     // Opened here and not during startup, so a failure gets a screen with a retry button.
     if app.try_state::<Library>().is_none() {
         let handle = app.clone();
-        let open = move || -> CoreResult<Manager> {
+        let open = move || -> CoreResult<(File, Manager)> {
             let dir = handle
                 .path()
                 .app_data_dir()
                 .map_err(|err| Error::msg(err.to_string()))?;
-            Manager::open(dir, PlatformDirs::from_system()?)
+            Ok((
+                only_instance(&dir)?,
+                Manager::open(dir, PlatformDirs::from_system()?)?,
+            ))
         };
-        let manager = tauri::async_runtime::spawn_blocking(open)
+        let (lock, manager) = tauri::async_runtime::spawn_blocking(open)
             .await
             .map_err(|err| err.to_string())?
             .map_err(|err| err.to_string())?;
+        app.manage(lock);
         app.manage::<Library>(Arc::new(Mutex::new(manager)));
     }
     change(app.state(), |_| Ok(())).await
@@ -284,6 +289,17 @@ async fn open_folder(
             .map_err(|err| Error::msg(err.to_string()))
     })
     .await
+}
+
+/// Two windows on one library could delete each other's downloads. Holds until the file closes.
+fn only_instance(data_dir: &Path) -> CoreResult<File> {
+    std::fs::create_dir_all(data_dir)?;
+    let file = File::create(data_dir.join("lock"))?;
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(Error::msg("Contained is already open")),
+        // Some network drives have no locks. That is no reason to stay closed.
+        _ => Ok(file),
+    }
 }
 
 pub fn run() {
