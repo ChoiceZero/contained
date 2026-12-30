@@ -54,25 +54,26 @@ fn files_run(arguments: &[Cow<str>], cwd: &Path) -> Vec<PathBuf> {
     let name = program.rsplit('/').next().unwrap_or_default();
     let name = name.trim_start_matches('-');
     let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
-    // Letters that end an option when code or a module name follows it instead of a script.
-    let shell = matches!(
-        name,
-        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish"
-    );
-    let inline: &[char] = match name {
-        _ if shell => &['c'],
-        "python" | "pypy" => &['c', 'm'],
-        "perl" | "ruby" | "lua" => &['e'],
-        "node" | "nodejs" => &['e', 'p'],
-        "php" => &['r'],
-        "java" | "mono" | "wine" => &[],
+    // Option letters that run code or a module instead of a script, and letters whose value can
+    // follow in the same argument, as in `ruby -rdate`.
+    let (inline, valued) = match name {
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish" => ("c", "oOC"),
+        "python" | "pypy" => ("cm", "WXQ"),
+        "perl" => ("e", "MmIiFxD:"),
+        "ruby" => ("e", "rIEFxKCWi"),
+        "lua" => ("e", "l"),
+        "node" | "nodejs" => ("ep", "rC"),
+        "php" => ("r", "dczftS"),
+        "java" | "mono" | "wine" => ("", ""),
         _ => return files,
     };
     let mut scripts: Vec<&str> = Vec::new();
     for argument in arguments.iter().filter(|argument| !argument.is_empty()) {
         if argument.starts_with('-') {
-            // Shells take the code from the next argument wherever the letter is, as in `-ce`.
-            let runs_code = argument.ends_with(inline) || (shell && argument.contains(inline));
+            let decisive = argument
+                .chars()
+                .find(|&letter| inline.contains(letter) || valued.contains(letter));
+            let runs_code = decisive.is_some_and(|letter| inline.contains(letter));
             if !argument.starts_with("--") && runs_code {
                 // What came before were option values, unless a full path says otherwise.
                 scripts.retain(|script| script.starts_with('/'));
@@ -156,6 +157,18 @@ mod tests {
         assert!(runs(&["/bin/sh", &gone]) && runs(&["/bin/sh", &gone, "/bin/sh"]));
 
         assert!(!runs(&["sh"]) && !runs(&["-bash"]) && !runs(&[""]) && !runs(&[]));
+        for line in [
+            ["php", "-ddisplay_errors=stderr"],
+            ["ruby", "-rdate"],
+            ["perl", "-Mfeature"],
+            ["perl", "-d:Trace"],
+            ["python3", "-Wignore::a.b.c"],
+        ] {
+            assert!(runs(&[line[0], line[1], &script]), "{line:?}");
+        }
+        assert!(runs(&["php", "-d", "display_errors=stderr", &script]));
+        assert!(!runs(&["perl", "-wne", "print"]) && !runs(&["python3", "-Bc", "pass"]));
+
         assert!(!runs(&["../other.sh"]) && !runs(&["/bin/sh", "../other.sh"]));
         assert!(!runs(&["/bin/sh", "../gone.sh"]) && runs(&["/bin/sh", "../app/gone.sh"]));
         assert!(!runs(&["tail", "-f", &log]) && !runs(&["/usr/bin/vim", &script]));
