@@ -55,17 +55,25 @@ fn files_run(arguments: &[Cow<str>], cwd: &Path) -> Vec<PathBuf> {
     let name = name.trim_start_matches('-');
     let name = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
     // Letters that end an option when code or a module name follows it instead of a script.
+    let shell = matches!(
+        name,
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish"
+    );
     let inline: &[char] = match name {
-        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh" | "fish" => &['c'],
+        _ if shell => &['c'],
         "python" | "pypy" => &['c', 'm'],
-        "perl" | "ruby" | "node" | "nodejs" | "lua" => &['e'],
-        "java" | "mono" | "php" | "wine" => &[],
+        "perl" | "ruby" | "lua" => &['e'],
+        "node" | "nodejs" => &['e', 'p'],
+        "php" => &['r'],
+        "java" | "mono" | "wine" => &[],
         _ => return files,
     };
     let mut scripts: Vec<&str> = Vec::new();
     for argument in arguments.iter().filter(|argument| !argument.is_empty()) {
         if argument.starts_with('-') {
-            if !argument.starts_with("--") && argument.ends_with(inline) {
+            // Shells take the code from the next argument wherever the letter is, as in `-ce`.
+            let runs_code = argument.ends_with(inline) || (shell && argument.contains(inline));
+            if !argument.starts_with("--") && runs_code {
                 // What came before were option values, unless a full path says otherwise.
                 scripts.retain(|script| script.starts_with('/'));
                 break;
@@ -153,6 +161,8 @@ mod tests {
         assert!(!runs(&["tail", "-f", &log]) && !runs(&["/usr/bin/vim", &script]));
         assert!(!runs(&["/bin/sh", "/bin/sh", &log]));
         assert!(!runs(&["python3", "-W", "ignore", "-c", "import time"]));
+        assert!(!runs(&["bash", "-ce", "sleep 9; :"]) && !runs(&["node", "-p", "1"]));
+        assert!(!runs(&["php", "-r", "sleep(9);"]));
         assert!(!runs(&["sh", "-c", "sleep 9"]) && !runs(&["python3", "-m", "http.server"]));
     }
 }
