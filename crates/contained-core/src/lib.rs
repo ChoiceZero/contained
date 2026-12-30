@@ -1,5 +1,6 @@
 pub mod error;
 pub mod model;
+mod running;
 pub mod storage;
 pub mod updates;
 pub mod util;
@@ -21,7 +22,7 @@ use crate::storage::{inspect_source, scan_storage, PlatformDirs};
 use crate::updates::{is_newer, normalize_update_source, update_client, Fetcher, Staged, STAGING};
 use crate::util::{
     expand_tilde, make_executable, new_id, normalize_data_paths, normalize_rel_path, now_rfc3339,
-    read_json, remove_path, slugify, validate_app_id, write_json,
+    read_json, remove_path, slugify, stays_inside, validate_app_id, write_json,
 };
 
 type InstalledApp = (AppManifest, PathBuf);
@@ -118,11 +119,20 @@ impl Manager {
     }
 
     fn is_running(&mut self, app_id: &str) -> bool {
-        let Some(children) = self.children.get_mut(app_id) else {
-            return false;
-        };
-        children.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
-        !children.is_empty()
+        let processes = running::processes();
+        if let Some(children) = self.children.get_mut(app_id) {
+            // A launcher script may exit while the program it started goes on in its group.
+            children.retain_mut(|child| {
+                matches!(child.try_wait(), Ok(None))
+                    || processes.iter().any(|process| process.group == child.id())
+            });
+            if !children.is_empty() {
+                return true;
+            }
+        }
+        // Also covers apps launched before a restart of Contained, or without it.
+        let folder = self.library_dir().join(app_id);
+        running::uses_folder(&processes, &folder)
     }
 
     fn ensure_closed(&mut self, app_id: &str, name: &str) -> Result<()> {
@@ -137,6 +147,7 @@ impl Manager {
         let folder = self.library_dir().join(app_id);
         let mut manifest = read_json::<AppManifest>(&folder.join(".contained").join("app.json"))?
             .ok_or_else(|| Error::AppNotFound(app_id.to_string()))?;
+        manifest.data_paths = normalize_data_paths(&manifest.data_paths).map_err(Error::msg)?;
         manifest.id = app_id.to_string();
         Ok((manifest, folder))
     }
@@ -163,6 +174,12 @@ impl Manager {
             }
             match read_json::<AppManifest>(&manifest_path) {
                 Ok(Some(mut manifest)) => {
+                    // Copied folders bring their own manifest, which could point outside the app.
+                    let Ok(data_paths) = normalize_data_paths(&manifest.data_paths) else {
+                        unmanaged.push(entry.path().to_string_lossy().to_string());
+                        continue;
+                    };
+                    manifest.data_paths = data_paths;
                     // Folder name is the canonical id.
                     manifest.id = name;
                     apps.push((manifest, entry.path()));
@@ -409,6 +426,7 @@ impl Manager {
         if name.is_empty() {
             return Err(Error::msg("App name is required"));
         }
+        self.ensure_same_library(&staged)?;
         let executable = updates::pick_executable(&staged.content, name, None)?;
         updates::record_shipped(&staged.content)?;
         let now = now_rfc3339();
@@ -624,7 +642,10 @@ impl Manager {
             let target = PathBuf::from(&entry.path);
             match entry.kind {
                 StorageKind::InFolder => {
-                    if target == folder || !target.starts_with(&folder) {
+                    let inside = target
+                        .parent()
+                        .is_some_and(|parent| stays_inside(&folder, parent));
+                    if target == folder || !target.starts_with(&folder) || !inside {
                         return Err(Error::msg(
                             "Refusing to delete a path outside the app folder",
                         ));
@@ -691,9 +712,27 @@ impl Manager {
         Ok((source, manifest.version))
     }
 
+    /// The library can change in Settings while a download runs.
+    fn ensure_same_library(&self, staged: &Staged) -> Result<()> {
+        if staged.content.starts_with(self.library_dir()) {
+            Ok(())
+        } else {
+            Err(Error::msg(
+                "The library folder changed during the download. Try again.",
+            ))
+        }
+    }
+
     pub fn finish_update(&mut self, app_id: &str, staged: Staged) -> Result<AppView> {
         let (mut manifest, folder) = self.load_manifest(app_id)?;
         self.ensure_closed(app_id, &manifest.name)?;
+        self.ensure_same_library(&staged)?;
+        if !is_newer(&staged.release.latest_version, &manifest.version) {
+            return Err(Error::msg(format!(
+                "Already on the latest version (v{})",
+                manifest.version
+            )));
+        }
         let content = &staged.content;
         let executable =
             updates::pick_executable(content, &manifest.name, Some(&manifest.executable))?;
@@ -1429,7 +1468,10 @@ mod tests {
             "1.0",
             &[("tool.sh", "1"), ("old.so", "1"), ("sub/a.txt", "1")],
         );
-        let second = release("2.0", &[("tool.sh", "2"), ("new.so", "2")]);
+        let second = release(
+            "2.0",
+            &[("tool.sh", "2"), ("new.so", "2"), ("prefs.ini", "default")],
+        );
 
         let source = UpdateSource::Manifest {
             url: "https://example.test/tool.json".into(),
@@ -1448,6 +1490,98 @@ mod tests {
         assert_eq!(fs::read(folder.join("prefs.ini")).unwrap(), b"mine");
         assert!(!folder.join("old.so").exists() && !folder.join("sub").exists());
         assert!(folder.join("new.so").exists());
+    }
+
+    #[test]
+    fn a_manifest_cannot_point_data_outside_its_folder() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let app = add_sample(&mut manager, tmp.path(), "Copied");
+        let folder = PathBuf::from(&app.folder_path);
+        let precious = tmp.path().join("precious");
+        fs::create_dir_all(&precious).unwrap();
+        let path = folder.join(".contained/app.json");
+        let mut manifest: AppManifest = read_json(&path).unwrap().unwrap();
+
+        manifest.data_paths = vec!["../../precious".into()];
+        write_json(&path, &manifest).unwrap();
+        assert!(manager.bootstrap().unwrap().apps.is_empty());
+        assert!(manager.delete_app(&app.manifest.id, &[]).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(tmp.path(), folder.join("link")).unwrap();
+            manifest.data_paths = vec!["link/precious".into()];
+            write_json(&path, &manifest).unwrap();
+            let target = folder.join("link/precious").to_string_lossy().to_string();
+            let err = manager.delete_data(&app.manifest.id, &[target]);
+            assert!(err.unwrap_err().to_string().contains("outside"));
+        }
+        assert!(precious.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_release_cannot_write_through_links() {
+        let tmp = TempDir::new().unwrap();
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        let (old, new) = (tmp.path().join("old"), tmp.path().join("new"));
+        for dir in [&old, &new] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        std::os::unix::fs::symlink(&other, new.join(".contained")).unwrap();
+        updates::record_shipped(&new).unwrap();
+        assert!(!other.join("files.json").exists() && new.join(".contained/files.json").is_file());
+
+        fs::create_dir_all(old.join("data")).unwrap();
+        fs::write(old.join("data/save.db"), "mine").unwrap();
+        std::os::unix::fs::symlink(&other, new.join("data")).unwrap();
+        let mut manager = make_manager(&tmp.path().join("m"));
+        let mut manifest = add_sample(&mut manager, tmp.path(), "Linked").manifest;
+        manifest.data_paths = vec!["data/save.db".into()];
+        assert!(updates::carry_over(&manifest, &old, &new).is_err());
+        assert!(!other.join("save.db").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn knows_an_app_runs_after_a_restart_or_when_its_script_ends() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let app = add_sample(&mut manager, tmp.path(), "Runner");
+        let id = app.manifest.id.clone();
+        let script = Path::new(&app.folder_path).join(&app.manifest.executable);
+        let run = |manager: &mut Manager, body: &str| {
+            fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+            manager.launch_app(&id).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        };
+
+        run(&mut manager, "sleep 1 & exit 0");
+        assert!(manager.is_running(&id));
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(!manager.is_running(&id));
+
+        run(&mut manager, "sleep 1; true");
+        let dirs = manager.dirs.clone();
+        let mut restarted = Manager::open(manager.data_dir.clone(), dirs).unwrap();
+        assert!(restarted.is_running(&id));
+        assert!(restarted.delete_app(&id, &[]).is_err());
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(!restarted.is_running(&id));
+    }
+
+    #[test]
+    fn refuses_a_download_for_another_library() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let app = add_sample(&mut manager, tmp.path(), "Moved");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(elsewhere.join("content")).unwrap();
+        let staged = Staged::for_test(elsewhere, "9.0");
+        let err = manager.finish_update(&app.manifest.id, staged).unwrap_err();
+        assert!(err.to_string().contains("library folder changed"));
     }
 
     #[test]

@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::fs::{File, TryLockError};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use contained_core::model::{
@@ -206,12 +207,24 @@ async fn open_folder(
     .await
 }
 
+/// Two windows on one library could delete each other's downloads. Holds until the file closes.
+fn only_instance(data_dir: &Path) -> CoreResult<File> {
+    std::fs::create_dir_all(data_dir)?;
+    let file = File::create(data_dir.join("lock"))?;
+    match file.try_lock() {
+        Err(TryLockError::WouldBlock) => Err(Error::msg("Contained is already open")),
+        // Some network drives have no locks. That is no reason to stay closed.
+        _ => Ok(file),
+    }
+}
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir: PathBuf = app.path().app_data_dir()?;
+            app.manage(only_instance(&data_dir)?);
             let manager = Manager::open(data_dir, PlatformDirs::from_system()?)?;
             app.manage::<Library>(Arc::new(Mutex::new(manager)));
             Ok(())

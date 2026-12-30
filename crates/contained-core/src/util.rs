@@ -197,13 +197,20 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    #[cfg(unix)]
     if fs::symlink_metadata(src)?.file_type().is_symlink() {
-        std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
-        return Ok(());
-    }
-    if src.is_dir() {
-        return copy_tree(src, dst);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
+            return Ok(());
+        }
+        // Following it could copy a folder into itself forever.
+        #[cfg(not(unix))]
+        if src.is_dir() {
+            return Err(Error::msg(format!(
+                "Cannot copy {}: it is a link to another folder",
+                src.display()
+            )));
+        }
     }
     fs::copy(src, dst)?;
     Ok(())
@@ -225,6 +232,16 @@ pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `path`, or its closest existing parent, lies in `root` once links are followed.
+pub fn stays_inside(root: &Path, path: &Path) -> bool {
+    let Ok(root) = fs::canonicalize(root) else {
+        return false;
+    };
+    path.ancestors()
+        .find_map(|part| fs::canonicalize(part).ok())
+        .is_some_and(|real| real.starts_with(root))
 }
 
 /// Copies a file, symlink or folder.

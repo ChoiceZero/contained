@@ -78,6 +78,7 @@ function FromRelease({ shell }: { shell: Shell }) {
             <input
               autoFocus
               required
+              disabled={looking}
               value={url}
               onChange={(event) => {
                 setUrl(event.target.value);
@@ -93,6 +94,7 @@ function FromRelease({ shell }: { shell: Shell }) {
         <label className="check">
           <input
             type="checkbox"
+            disabled={looking}
             checked={prerelease}
             onChange={(event) => {
               setPrerelease(event.target.checked);
