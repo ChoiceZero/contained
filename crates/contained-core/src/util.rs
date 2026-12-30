@@ -276,6 +276,18 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T
     }
 }
 
+/// Like [`read_json`], but moves a damaged file aside as `*.broken` so the app can start.
+pub fn read_json_or_default<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    match read_json(path) {
+        Ok(value) => Ok(value.unwrap_or_default()),
+        Err(Error::Json(_)) => {
+            fs::rename(path, path.with_extension("json.broken"))?;
+            Ok(T::default())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {

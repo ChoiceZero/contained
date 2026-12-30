@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{Error, Result};
 use crate::model::{
-    AppManifest, AssetChoice, ReleasePreview, UpdateCheck, UpdateProgress, UpdateSource,
-    UpdateStage,
+    AppManifest, AssetChoice, ReleaseNotes, ReleasePreview, UpdateCheck, UpdateProgress,
+    UpdateSource, UpdateStage,
 };
 use crate::storage::{friendly_name, list_executables};
 use crate::util::{
@@ -20,7 +20,8 @@ use crate::util::{
     remove_path, sanitize_file_name, short_id, write_json,
 };
 
-const USER_AGENT: &str = "Contained/0.1 (+https://github.com/ChoiceZero/contained)";
+const USER_AGENT: &str = "Contained";
+const APP_REPO: &str = "ChoiceZero/contained";
 pub(crate) const STAGING: &str = ".contained-staging";
 const BACKUP: &str = ".contained-backup-";
 const SHIPPED: &str = ".contained/files.json";
@@ -134,6 +135,12 @@ fn version_parts(raw: &str) -> (Vec<u64>, Option<String>) {
     (nums, pre)
 }
 
+/// `nightly.10` is newer than `nightly.9`.
+fn compare_prereleases(a: &str, b: &str) -> Ordering {
+    let part = |raw: &str| (raw.parse::<u64>().ok(), raw.to_string());
+    a.split('.').map(part).cmp(b.split('.').map(part))
+}
+
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
     let (nums_a, pre_a) = version_parts(a);
     let (nums_b, pre_b) = version_parts(b);
@@ -142,7 +149,7 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(x), Some(y)) => x.cmp(&y),
+            (Some(x), Some(y)) => compare_prereleases(&x, &y),
         },
         other => other,
     }
@@ -533,12 +540,7 @@ pub(crate) fn update_client() -> Client {
         .unwrap_or_else(|_| Client::new())
 }
 
-fn resolve_github(
-    client: &Client,
-    repo: &str,
-    prerelease: bool,
-    hint: Option<&str>,
-) -> Result<ResolvedRelease> {
+fn github_releases(client: &Client, repo: &str) -> Result<Vec<GithubRelease>> {
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
     let mut request = client
         .get(&url)
@@ -549,25 +551,23 @@ fn resolve_github(
         request = request.bearer_auth(token);
     }
     let response = request.send()?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        let detail = body
-            .lines()
-            .find(|line| line.contains("message"))
-            .unwrap_or("")
-            .trim()
-            .trim_matches(|c| c == '{' || c == '}' || c == ' ');
-        return Err(Error::msg(format!(
-            "GitHub returned {status}{}",
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", truncate_chars(detail, 180))
-            }
-        )));
+    match response.status().as_u16() {
+        200 => Ok(response.json()?),
+        404 => Err(Error::msg(format!("No public repository found at {repo}"))),
+        403 | 429 => Err(Error::msg(
+            "GitHub's hourly request limit is reached. Try again later.",
+        )),
+        status => Err(Error::msg(format!("GitHub returned an error ({status})"))),
     }
-    let releases: Vec<GithubRelease> = response.json()?;
+}
+
+fn resolve_github(
+    client: &Client,
+    repo: &str,
+    prerelease: bool,
+    hint: Option<&str>,
+) -> Result<ResolvedRelease> {
+    let releases = github_releases(client, repo)?;
     let mut eligible: Vec<GithubRelease> = releases
         .into_iter()
         .filter(|release| !release.draft && !release.tag_name.trim().is_empty())
@@ -919,6 +919,28 @@ impl Fetcher {
         checks
     }
 
+    /// Looks for a newer Contained. Prerelease builds also hear about prereleases.
+    pub fn check_self(&self, current: &str) -> Result<UpdateCheck> {
+        let release = resolve_github(&self.client, APP_REPO, current.contains('-'), None)?;
+        let mut check = check_from_release("contained", current, &release, &now_rfc3339());
+        check.error = None;
+        Ok(check)
+    }
+
+    /// Contained's own releases, newest first.
+    pub fn changelog(&self) -> Result<Vec<ReleaseNotes>> {
+        Ok(github_releases(&self.client, APP_REPO)?
+            .into_iter()
+            .filter(|release| !release.draft)
+            .map(|release| ReleaseNotes {
+                version: clean_version(&release.tag_name),
+                published_at: release.published_at,
+                notes: release.body.as_deref().and_then(release_notes),
+                url: release.html_url,
+            })
+            .collect())
+    }
+
     /// Downloads, verifies and extracts the latest release. `key` labels progress events.
     /// With `newer_than`, stops before downloading unless the release is an upgrade.
     pub fn fetch(
@@ -1157,6 +1179,7 @@ mod tests {
         assert!(is_newer("1.2.0", "1.2.0-rc.1"));
         assert!(is_newer("1.2.0-rc.2", "1.2.0-rc.1"));
         assert!(!is_newer("1.2.0-beta", "1.2.0"));
+        assert!(is_newer("0.0.2-nightly.10", "0.0.2-nightly.9"));
         assert!(is_newer("release-1.3.0", "1.2.9"));
         assert_eq!(clean_version("v1.8.2"), "1.8.2");
         assert_eq!(clean_version("nightly-2026"), "nightly-2026");

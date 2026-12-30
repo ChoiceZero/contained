@@ -4,12 +4,10 @@ use thiserror::Error;
 pub enum Error {
     #[error("{0}")]
     Message(String),
-    #[error("I/O error: {0}")]
+    #[error("File error: {0}")]
     Io(#[from] std::io::Error),
     #[error("Invalid JSON: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("Network error: {0}")]
-    Http(#[from] reqwest::Error),
     #[error("Archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
     #[error("No app found with id '{0}'")]
@@ -17,6 +15,20 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<reqwest::Error> for Error {
+    fn from(err: reqwest::Error) -> Self {
+        let host = err
+            .url()
+            .and_then(|url| url.host_str())
+            .unwrap_or("the server");
+        Error::Message(if err.is_connect() || err.is_timeout() {
+            format!("Could not reach {host}. Check your internet connection.")
+        } else {
+            format!("Unexpected answer from {host}: {err}")
+        })
+    }
+}
 
 impl Error {
     pub fn msg(message: impl Into<String>) -> Self {

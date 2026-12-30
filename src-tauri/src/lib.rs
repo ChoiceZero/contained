@@ -2,8 +2,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use contained_core::model::{
-    AddAppInput, Bootstrap, ReleasePreview, SettingsPatch, SourceInspection, UpdateAppInput,
-    UpdateProgress, UpdateSource,
+    AddAppInput, Bootstrap, ImportReport, ReleaseNotes, ReleasePreview, SettingsPatch,
+    SourceInspection, UpdateAppInput, UpdateCheck, UpdateProgress, UpdateSource,
 };
 use contained_core::storage::PlatformDirs;
 use contained_core::{Error, Manager, Result as CoreResult};
@@ -45,8 +45,19 @@ where
 }
 
 #[tauri::command]
-async fn bootstrap(library: State<'_, Library>) -> Result<Bootstrap, String> {
-    change(library, |_| Ok(())).await
+async fn bootstrap(app: AppHandle) -> Result<Bootstrap, String> {
+    // Opened here and not during startup, so a failure gets a screen with a retry button.
+    if app.try_state::<Library>().is_none() {
+        let open = || -> CoreResult<Manager> {
+            let dir = app
+                .path()
+                .app_data_dir()
+                .map_err(|err| Error::msg(err.to_string()))?;
+            Manager::open(dir, PlatformDirs::from_system()?)
+        };
+        app.manage::<Library>(Arc::new(Mutex::new(open().map_err(|err| err.to_string())?)));
+    }
+    change(app.state(), |_| Ok(())).await
 }
 
 #[tauri::command]
@@ -187,8 +198,72 @@ async fn update_settings(
 }
 
 #[tauri::command]
-async fn clear_events(library: State<'_, Library>) -> Result<Bootstrap, String> {
-    change(library, |manager| manager.clear_events()).await
+async fn clear_history(library: State<'_, Library>) -> Result<Bootstrap, String> {
+    change(library, |manager| manager.clear_history()).await
+}
+
+#[tauri::command]
+async fn reset(library: State<'_, Library>) -> Result<Bootstrap, String> {
+    change(library, |manager| manager.reset()).await
+}
+
+#[tauri::command]
+async fn export_backup(library: State<'_, Library>, path: PathBuf) -> Result<(), String> {
+    blocking(library, move |library| lock(library)?.export(&path)).await
+}
+
+#[tauri::command]
+async fn import_backup(
+    library: State<'_, Library>,
+    path: PathBuf,
+    replace: bool,
+) -> Result<ImportReport, String> {
+    blocking(library, move |library| {
+        lock(library)?.import(&path, replace)
+    })
+    .await
+}
+
+/// Looks for a newer Contained, at most once a day unless `force` is set.
+#[tauri::command]
+async fn check_self(
+    app: AppHandle,
+    library: State<'_, Library>,
+    force: bool,
+) -> Result<UpdateCheck, String> {
+    let current = app.package_info().version.to_string();
+    blocking(library, move |library| {
+        let (fetcher, recent) = {
+            let manager = lock(library)?;
+            (manager.fetcher(), manager.recent_self_check())
+        };
+        if let Some(recent) = recent.filter(|check| !force && check.current_version == current) {
+            return Ok(recent);
+        }
+        let check = fetcher.check_self(&current)?;
+        lock(library)?.store_self_check(&check)?;
+        Ok(check)
+    })
+    .await
+}
+
+/// Contained's release notes, from the last successful load when offline.
+#[tauri::command]
+async fn changelog(library: State<'_, Library>) -> Result<Vec<ReleaseNotes>, String> {
+    blocking(library, |library| {
+        let fetcher = lock(library)?.fetcher();
+        match fetcher.changelog() {
+            Ok(releases) => {
+                lock(library)?.store_changelog(&releases)?;
+                Ok(releases)
+            }
+            Err(err) => match lock(library)?.cached_changelog() {
+                cached if cached.is_empty() => Err(err),
+                cached => Ok(cached),
+            },
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -210,12 +285,6 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let data_dir: PathBuf = app.path().app_data_dir()?;
-            let manager = Manager::open(data_dir, PlatformDirs::from_system()?)?;
-            app.manage::<Library>(Arc::new(Mutex::new(manager)));
-            Ok(())
-        })
         .invoke_handler(tauri::generate_handler![
             bootstrap,
             inspect_source,
@@ -230,7 +299,12 @@ pub fn run() {
             install_release,
             install_update,
             update_settings,
-            clear_events,
+            clear_history,
+            reset,
+            export_backup,
+            import_backup,
+            check_self,
+            changelog,
             open_folder
         ])
         .run(tauri::generate_context!())
