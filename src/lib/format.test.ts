@@ -1,0 +1,23 @@
+import { expect, test } from 'vitest';
+import { formatBytes, joinArgs, launchesPerDay, splitArgs } from './format';
+
+test('formats sizes', () => {
+  expect([0, 512, 1536, 150 * 1024 ** 2].map(formatBytes)).toEqual(['0 B', '512 B', '1.5 KB', '150 MB']);
+});
+
+test('launch arguments survive a round trip', () => {
+  const args = ['--home', 'My Data/x', '-v'];
+  expect(splitArgs(joinArgs(args))).toEqual(args);
+});
+
+test('counts launches per day, including empty days', () => {
+  const today = new Date(2026, 2, 2, 15);
+  const at = (month: number, day: number) => new Date(2026, month, day, 9).toISOString();
+  const events = [
+    { kind: 'launched', timestamp: at(2, 2) },
+    { kind: 'launched', timestamp: at(2, 2) },
+    { kind: 'installed', timestamp: at(2, 1) },
+    { kind: 'launched', timestamp: at(1, 28) },
+  ];
+  expect(launchesPerDay(events, 3, today).map((day) => day.count)).toEqual([1, 0, 2]);
+});
