@@ -47,6 +47,8 @@ test('fills in values, plurals and messages from the core', () => {
 });
 
 test('an unknown language falls back to English', () => {
-  setLanguage('xx');
-  expect(t('nav.library')).toBe('Library');
+  for (const id of ['xx', 'constructor', '__proto__']) {
+    setLanguage(id);
+    expect(t('nav.library')).toBe('Library');
+  }
 });

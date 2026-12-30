@@ -264,7 +264,7 @@
     "help.keyMove": "Move through the library",
     "help.keyClose": "Close a dialog",
     "help.problem": "Something not working?",
-    "help.problemText": "Opens a form on GitHub in your browser. Nothing is sent until you submit it there.",
+    "help.problemText": "Opens a GitHub form in your browser, filled in with your version and system. Nothing is published until you submit it.",
     "help.install.q": "How do I add an app?",
     "help.install.a": "Open Add app. Enter a GitHub repository or a manifest link to install a release, or pick a folder or executable you already have.",
     "help.update.q": "How do updates work?",

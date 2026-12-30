@@ -22,7 +22,7 @@ If the environment variable `GITHUB_TOKEN` is set, Contained sends it to GitHub,
 
 ## Bug reports
 
-"Report a bug" opens a form on GitHub in your browser. It is filled in with the version, your operating system and the kind of error. Nothing is sent until you submit it. Reports on GitHub are public.
+"Report a bug" opens a form on GitHub in your browser. Opening it sends GitHub the version, your operating system and the kind of error, to fill in the form. Nothing is published until you submit it. Published reports are public.
 
 ## Export and delete
 

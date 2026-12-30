@@ -1,7 +1,7 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import type { AppView, Bootstrap, UpdateProgress, UpdateSource } from './types';
-import { formatBytes, glyphFor } from './lib/format';
+import { formatBytes, glyphFor, plain } from './lib/format';
 import { t, translateMessage } from './lib/i18n';
 import { readableOn } from './lib/themes';
 
@@ -235,8 +235,6 @@ export function Toggle({
 
 /** Headings, lists and paragraphs. Everything is plain text, so untrusted notes stay harmless. */
 export function Markdown({ text }: { text: string }) {
-  const plain = (line: string) =>
-    line.replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/<[^>]+>/g, '').replace(/\*\*|__|`/g, '');
   const blocks: ReactNode[] = [];
   let list: string[] = [];
   let paragraph: string[] = [];

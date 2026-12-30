@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, renameSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  button, click, dataDir, find, gone, home, library, manifest, nav, row, run, see, shot, test, until,
+  button, click, dataDir, find, gone, home, library, manifest, nav, releases, row, run, see, shot, test, until,
 } from './harness.mjs';
 
 const settings = () => JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf8'));
@@ -95,8 +95,15 @@ await test(async () => {
   await see('Restored the details of 5 apps.');
   assert.equal(manifest('vlc').launchCount, launches);
   assert(settings().grid && !settings().statistics);
+  const source = releases['/keepassxc.json'];
+  delete releases['/keepassxc.json'];
+  await click(button('Install 1 app'));
+  await gone('Backup imported');
+  await see('Backup imported'); // still missing, so it is offered again
+  releases['/keepassxc.json'] = source;
   await click(button('Install 1 app'));
   await until('reinstall', () => manifest('keepassxc').version === '2.8.0');
+  await until('saved details', () => manifest('keepassxc').args[0] === '--portable');
   await click("//button[@data-app='keepassxc']");
 
   // Help and About.

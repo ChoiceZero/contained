@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -488,6 +488,10 @@ fn matches_filter(name: &str, filter: &str) -> bool {
 
 /// Replaces version-like runs (`1.2.3`) with `*`.
 fn filter_for(name: &str) -> String {
+    star_versions(name, |_| true)
+}
+
+fn star_versions(name: &str, mut replace: impl FnMut(&str) -> bool) -> String {
     let mut out = String::new();
     let mut rest = name;
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
@@ -496,10 +500,68 @@ fn filter_for(name: &str) -> String {
             .map_or(rest.len(), |len| start + len);
         let run = rest[start..end].trim_end_matches('.');
         out.push_str(&rest[..start]);
-        out.push_str(if run.contains('.') { "*" } else { run });
+        let star = run.contains('.') && replace(run);
+        out.push_str(if star { "*" } else { run });
         rest = &rest[start + run.len()..];
     }
     out + rest
+}
+
+/// Replaces the version itself, but not digits of a longer number. A plain number can also be
+/// part of a word: in `Tool-32-win32` only the first one is the version, in `Tool32` it is.
+fn star_tag(name: &str, version: &str) -> String {
+    let digit = |c: char| c.is_ascii_digit();
+    let mut found: Vec<(usize, bool)> = name
+        .match_indices(version)
+        .filter(|_| !version.is_empty())
+        .filter_map(|(at, _)| {
+            let (before, after) = (&name[..at], &name[at + version.len()..]);
+            let in_number = before.trim_end_matches('.').ends_with(digit)
+                || after.trim_start_matches('.').starts_with(digit);
+            let in_word = before
+                .trim_end_matches(['v', 'V'])
+                .ends_with(char::is_alphabetic)
+                || after.starts_with(char::is_alphabetic);
+            (!in_number).then_some((at, in_word))
+        })
+        .collect();
+    if !version.contains('.') {
+        if found.iter().any(|(_, in_word)| !in_word) {
+            found.retain(|(_, in_word)| !in_word);
+        } else {
+            found.truncate(1);
+        }
+    }
+    let mut out = name.to_string();
+    for (at, _) in found.into_iter().rev() {
+        out.replace_range(at..at + version.len(), "*");
+    }
+    out
+}
+
+/// Files that differ only in another number, like `glibc2.17` and `glibc2.28`, keep that number.
+fn unique_filter(name: &str, version: &str, assets: &[GithubAsset]) -> String {
+    let filter = filter_for(name);
+    // The tag can say 1.0.0 where the file says 1.0, so numbers that all files share count too.
+    let shared: Vec<Vec<String>> = assets
+        .iter()
+        .filter(|asset| filter_for(&asset.name) == filter)
+        .map(|asset| {
+            let mut runs = Vec::new();
+            star_versions(&star_tag(&asset.name, version), |run| {
+                runs.push(run.to_string());
+                true
+            });
+            runs
+        })
+        .collect();
+    let mut index = 0;
+    star_versions(&star_tag(name, version), |run| {
+        index += 1;
+        shared
+            .iter()
+            .all(|runs| runs.get(index - 1).is_some_and(|other| other == run))
+    })
 }
 
 fn installable(name: &str) -> bool {
@@ -508,6 +570,7 @@ fn installable(name: &str) -> bool {
 
 fn select_asset<'a>(
     assets: &'a [GithubAsset],
+    version: &str,
     filter: Option<&str>,
     os: &str,
     arch: &str,
@@ -522,7 +585,14 @@ fn select_asset<'a>(
             Some(filter) => matches_filter(&asset.name, filter),
             None => *score > 0,
         })
-        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.name.cmp(&a.1.name)))
+        // `Tool-*.zip` also fits `Tool-1.0-portable.zip`, but it was made for `Tool-1.0.zip`.
+        .max_by_key(|(score, asset)| {
+            let own = filter.is_some_and(|f| {
+                filter_for(&asset.name).eq_ignore_ascii_case(f)
+                    || unique_filter(&asset.name, version, assets).eq_ignore_ascii_case(f)
+            });
+            (own, *score, Reverse(&asset.name))
+        })
         .map(|(_, asset)| asset)
 }
 
@@ -614,6 +684,7 @@ fn resolve_github(
     let latest_version = clean_version(&release.tag_name);
     let asset = select_asset(
         &release.assets,
+        &latest_version,
         hint,
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -637,7 +708,7 @@ fn resolve_github(
         .map(|asset| AssetChoice {
             name: asset.name.clone(),
             size: Some(asset.size).filter(|size| *size > 0),
-            filter: filter_for(&asset.name),
+            filter: unique_filter(&asset.name, &latest_version, &release.assets),
         })
         .collect();
 
@@ -854,6 +925,18 @@ fn extract_archive(archive: &Path, asset_name: &str, extract_dir: &Path) -> Resu
     Ok(())
 }
 
+/// Archives usually wrap everything in one versioned folder. A link does not count as one,
+/// because it could lead to an installed app.
+fn release_root(extracted: &Path) -> Result<PathBuf> {
+    let children: Vec<PathBuf> = fs::read_dir(extracted)?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .collect();
+    match children.as_slice() {
+        [only] if fs::symlink_metadata(only)?.is_dir() => Ok(only.clone()),
+        _ => Ok(extracted.to_path_buf()),
+    }
+}
+
 /// A verified, extracted release waiting to be moved into the library.
 #[derive(Debug)]
 pub struct Staged {
@@ -1023,15 +1106,7 @@ impl Fetcher {
             "Extracting release",
         );
         extract_archive(&archive, &name, &staged.content)?;
-        // Archives usually wrap everything in one versioned folder.
-        let children: Vec<PathBuf> = fs::read_dir(&staged.content)?
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        if let [only] = children.as_slice() {
-            if only.is_dir() {
-                staged.content = only.clone();
-            }
-        }
+        staged.content = release_root(&staged.content)?;
         emit(
             progress,
             key,
@@ -1137,9 +1212,11 @@ pub(crate) fn record_shipped(content: &Path) -> Result<()> {
 }
 
 /// Brings user files from the installed folder into the new release: every data path,
-/// plus any file the old release did not ship. The user's copy wins over a new release file.
+/// plus any file the old release did not ship. The user's copy wins over a new release file,
+/// and leaves the list of shipped files so that later updates keep it too.
 pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Result<()> {
-    let bring = |rel: &str| {
+    let mut release_files: HashSet<String> = read_json(&new.join(SHIPPED))?.unwrap_or_default();
+    let mut bring = |rel: &str| {
         let target = new.join(rel);
         if !target
             .parent()
@@ -1150,6 +1227,7 @@ pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Resu
             )));
         }
         remove_path(&target)?;
+        release_files.retain(|file| !Path::new(file).starts_with(rel));
         copy_path(&old.join(rel), &target)
     };
     for rel in &manifest.data_paths {
@@ -1177,7 +1255,7 @@ pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Resu
             bring(&rel)?;
         }
     }
-    Ok(())
+    write_json(&new.join(SHIPPED), &release_files)
 }
 
 /// Cleans up after a crash: drops partial downloads and restores an app caught mid-swap.
@@ -1234,6 +1312,63 @@ mod tests {
         let found = |name| checksum_asset(&assets, name).unwrap().name.as_str();
         assert_eq!(found("T-linux.zip"), "T-linux.zip.sha256");
         assert_eq!(found("T-mac.zip"), "SHA256SUMS");
+    }
+
+    #[test]
+    fn a_chosen_file_stays_chosen() {
+        let release = |names: &[&str], version: &str| -> Vec<GithubAsset> {
+            let asset = |name: &&str| GithubAsset {
+                name: name.replace('@', version),
+                browser_download_url: String::new(),
+                size: 0,
+                digest: None,
+            };
+            names.iter().map(asset).collect()
+        };
+        let names = [
+            "Tool-@.zip",
+            "Tool-@-portable.zip",
+            "Lib-@-glibc2.17.zip",
+            "Lib-@-glibc2.28.zip",
+            "App-v@-win32.zip",
+            "App-v@-win64.zip",
+            "Kit@.zip",
+            "Kit@-win32.zip",
+            "Kit@-win64.zip",
+        ];
+        // Tag and version in the file name, now and in the next release.
+        for (tag, file, next_tag, next_file) in [
+            ("1.0", "1.0", "1.1", "1.1"),
+            ("1.0.0", "1.0", "1.1.0", "1.1"),
+            ("1.0", "1.0.3", "1.1", "1.1.4"),
+            ("24", "24", "25", "25"),
+            ("32", "32", "33", "33"),
+            ("1.0-beta", "1.0-beta", "1.0-rc", "1.0-rc"),
+        ] {
+            let (now, next) = (release(&names, file), release(&names, next_file));
+            for (index, asset) in now.iter().enumerate() {
+                let filter = unique_filter(&asset.name, tag, &now);
+                for (assets, tag) in [(&now, tag), (&next, next_tag)] {
+                    let chosen =
+                        select_asset(assets, tag, Some(&filter), "linux", "x86_64").unwrap();
+                    assert_eq!(chosen.name, assets[index].name, "{filter}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_not_the_release_folder() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (installed, extracted) = (tmp.path().join("tool"), tmp.path().join("extract"));
+        fs::create_dir_all(&installed).unwrap();
+        fs::create_dir_all(&extracted).unwrap();
+        std::os::unix::fs::symlink(&installed, extracted.join("bundle")).unwrap();
+        assert_eq!(release_root(&extracted).unwrap(), extracted);
+        remove_path(&extracted.join("bundle")).unwrap();
+        fs::create_dir(extracted.join("bundle")).unwrap();
+        assert_eq!(release_root(&extracted).unwrap(), extracted.join("bundle"));
     }
 
     #[test]
@@ -1318,14 +1453,14 @@ mod tests {
                 digest: None,
             },
         ];
-        let chosen = select_asset(&assets, None, "linux", "x86_64").unwrap();
+        let chosen = select_asset(&assets, "1.0", None, "linux", "x86_64").unwrap();
         assert_eq!(chosen.name, "App-1.0.0-linux-x86_64.AppImage");
-        let hinted = select_asset(&assets, Some("windows"), "linux", "x86_64").unwrap();
+        let hinted = select_asset(&assets, "1.0", Some("windows"), "linux", "x86_64").unwrap();
         assert_eq!(hinted.name, "App-1.0.0-windows-x64.zip");
-        assert!(select_asset(&assets, Some("macos"), "linux", "x86_64").is_none());
+        assert!(select_asset(&assets, "1.0", Some("macos"), "linux", "x86_64").is_none());
         // Never fall back to a build for another system.
-        assert!(select_asset(&assets[..1], None, "linux", "x86_64").is_none());
-        assert!(select_asset(&assets[2..], None, "linux", "x86_64").is_none());
+        assert!(select_asset(&assets[..1], "1.0", None, "linux", "x86_64").is_none());
+        assert!(select_asset(&assets[2..], "1.0", None, "linux", "x86_64").is_none());
     }
 
     #[test]

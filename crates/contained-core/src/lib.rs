@@ -21,9 +21,9 @@ use crate::model::{
 use crate::storage::{inspect_source, scan_storage, PlatformDirs};
 use crate::updates::{is_newer, normalize_update_source, update_client, Fetcher, Staged, STAGING};
 use crate::util::{
-    expand_tilde, make_executable, new_id, normalize_data_paths, normalize_rel_path, now_rfc3339,
-    read_json, read_json_or_default, remove_path, slugify, stays_inside, validate_app_id,
-    write_json,
+    atomic_write, expand_tilde, make_executable, new_id, normalize_data_paths, normalize_rel_path,
+    now_rfc3339, read_json, read_json_or_default, remove_path, slugify, stays_inside,
+    validate_app_id, write_json,
 };
 
 const MAX_EVENTS: usize = 500;
@@ -351,7 +351,7 @@ impl Manager {
         }
 
         let now = now_rfc3339();
-        let manifest = AppManifest {
+        let mut manifest = AppManifest {
             id: String::new(),
             name,
             description: input.description.trim().to_string(),
@@ -377,7 +377,10 @@ impl Manager {
                 .to_string_lossy()
                 .to_string();
             validate_app_id(&id)?;
-            return self.register(&source_dir, &id, manifest);
+            ensure_own_executable(&source_dir, &manifest)?;
+            manifest.id = id;
+            write_details(&source_dir, &manifest)?;
+            return Ok(self.added(manifest, &source_dir));
         }
         let staging = library.join(STAGING).join(new_id());
         let result = (|| {
@@ -393,32 +396,39 @@ impl Manager {
     }
 
     /// Moves finished content into the library under a free id.
-    fn move_in(&mut self, content: &Path, manifest: AppManifest) -> Result<AppView> {
+    fn move_in(&mut self, content: &Path, mut manifest: AppManifest) -> Result<AppView> {
+        ensure_own_executable(content, &manifest)?;
         let library = self.library_dir();
-        let base = slugify(&manifest.name);
+        let base = if manifest.id.is_empty() {
+            slugify(&manifest.name)
+        } else {
+            manifest.id.clone()
+        };
         let mut id = base.clone();
         let mut counter = 2;
         while library.join(&id).exists() {
             id = format!("{base}-{counter}");
             counter += 1;
         }
-        let folder = library.join(&id);
+        manifest.id = id;
+        write_details(content, &manifest)?;
+        // Last, so a failed install leaves nothing behind in the library.
+        let folder = library.join(&manifest.id);
         fs::rename(content, &folder)?;
-        self.register(&folder, &id, manifest)
+        Ok(self.added(manifest, &folder))
     }
 
-    fn register(&mut self, folder: &Path, id: &str, mut manifest: AppManifest) -> Result<AppView> {
-        manifest.id = id.to_string();
-        make_executable(&folder.join(&manifest.executable))?;
-        write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+    fn added(&mut self, manifest: AppManifest, folder: &Path) -> AppView {
         self.push_event(
             "installed",
-            Some(id),
+            Some(&manifest.id),
             &manifest.name,
             format!("Added {} to the library", manifest.name),
         );
-        self.save_events()?;
-        Ok(self.app_view(manifest, folder))
+        // The app is installed. An error here would invite a second install, and the next
+        // change saves the history again.
+        let _ = self.save_events();
+        self.app_view(manifest, folder)
     }
 
     pub fn fetcher(&self) -> Fetcher {
@@ -428,11 +438,13 @@ impl Manager {
         }
     }
 
-    /// Adds a downloaded release as a new app that keeps following its source.
+    /// Adds a downloaded release as a new app that keeps following its source. `saved` brings
+    /// the details from a backup, under the same id when that is free.
     pub fn finish_install(
         &mut self,
         name: &str,
         source: UpdateSource,
+        saved: Option<AppManifest>,
         staged: Staged,
     ) -> Result<AppView> {
         let source = normalize_update_source(source)?;
@@ -441,28 +453,36 @@ impl Manager {
             return Err(Error::msg("App name is required"));
         }
         self.ensure_same_library(&staged)?;
-        let executable = updates::pick_executable(&staged.content, name, None)?;
+        let previous = saved.as_ref().map(|app| app.executable.as_str());
+        let executable = updates::pick_executable(&staged.content, name, previous)?;
         updates::record_shipped(&staged.content)?;
         let now = now_rfc3339();
+        let details = saved.unwrap_or_else(|| AppManifest {
+            id: String::new(),
+            name: name.to_string(),
+            description: String::new(),
+            version: String::new(),
+            executable: String::new(),
+            args: Vec::new(),
+            category: default_category(""),
+            icon: default_icon(""),
+            color: color_for(name),
+            hidden: false,
+            data_paths: vec!["data".into()],
+            update_source: None,
+            added_at: now.clone(),
+            updated_at: String::new(),
+            last_launched_at: None,
+            launch_count: 0,
+        });
         self.move_in(
             &staged.content,
             AppManifest {
-                id: String::new(),
-                name: name.to_string(),
-                description: String::new(),
                 version: staged.release.latest_version.clone(),
                 executable,
-                args: Vec::new(),
-                category: default_category(""),
-                icon: default_icon(""),
-                color: color_for(name),
-                hidden: false,
-                data_paths: vec!["data".into()],
                 update_source: Some(source),
-                added_at: now.clone(),
                 updated_at: now,
-                last_launched_at: None,
-                launch_count: 0,
+                ..details
             },
         )
     }
@@ -842,8 +862,20 @@ impl Manager {
         Ok(self.settings.clone())
     }
 
+    /// A missing library reads as an empty one, which must not pass for the user's apps.
+    fn ensure_library(&self) -> Result<()> {
+        if self.library_dir().is_dir() {
+            Ok(())
+        } else {
+            Err(Error::msg(
+                "The library folder is not available. Connect its drive or choose another folder first.",
+            ))
+        }
+    }
+
     /// Forgets activity, launch counts and last launches.
     pub fn clear_history(&mut self) -> Result<()> {
+        self.ensure_library()?;
         for (mut manifest, folder) in self.load_apps()?.0 {
             if manifest.launch_count > 0 || manifest.last_launched_at.is_some() {
                 manifest.launch_count = 0;
@@ -856,6 +888,7 @@ impl Manager {
     }
 
     pub fn export(&self, path: &Path) -> Result<()> {
+        self.ensure_library()?;
         write_json(
             path,
             &Backup {
@@ -878,15 +911,24 @@ impl Manager {
     /// the current history. The library folder and installed files stay as they are.
     pub fn import(&mut self, path: &Path, replace: bool) -> Result<ImportReport> {
         let backup = read_backup(path)?;
+        self.ensure_library()?;
         let library = self.library_dir();
         let (installed, _) = self.load_apps()?;
         let mut writes: Vec<(PathBuf, AppManifest)> = Vec::new();
         let mut missing = Vec::new();
+        // Apps the backup does not know by id. A saved app may claim one of them by name.
+        let mut unclaimed: Vec<&InstalledApp> = installed
+            .iter()
+            .filter(|(app, _)| !backup.apps.iter().any(|saved| saved.id == app.id))
+            .collect();
         for saved in backup.apps {
-            let current = installed
-                .iter()
-                .find(|(app, _)| app.id == saved.id)
-                .or_else(|| installed.iter().find(|(app, _)| app.name == saved.name));
+            let by_id = installed.iter().find(|(app, _)| app.id == saved.id);
+            let current = by_id.or_else(|| {
+                let named = |app: &&InstalledApp| app.0.name == saved.name;
+                let index = unclaimed.iter().position(named)?;
+                let only = unclaimed.iter().filter(|app| named(app)).count() == 1;
+                only.then(|| unclaimed.remove(index))
+            });
             if let Some((app, folder)) = current {
                 let merged = AppManifest {
                     // These describe the files on disk, which a backup does not change.
@@ -894,11 +936,19 @@ impl Manager {
                     version: app.version.clone(),
                     executable: app.executable.clone(),
                     updated_at: app.updated_at.clone(),
-                    launch_count: saved.launch_count.max(app.launch_count),
-                    last_launched_at: saved
-                        .last_launched_at
-                        .clone()
-                        .max(app.last_launched_at.clone()),
+                    launch_count: if replace {
+                        saved.launch_count
+                    } else {
+                        saved.launch_count.max(app.launch_count)
+                    },
+                    last_launched_at: if replace {
+                        saved.last_launched_at.clone()
+                    } else {
+                        saved
+                            .last_launched_at
+                            .clone()
+                            .max(app.last_launched_at.clone())
+                    },
                     ..saved
                 };
                 writes.push((folder.clone(), merged));
@@ -906,48 +956,64 @@ impl Manager {
                 writes.push((library.join(&saved.id), saved));
             } else {
                 missing.push(MissingApp {
+                    id: saved.id,
                     name: saved.name,
                     update_source: saved.update_source,
                 });
             }
         }
 
-        // All or nothing: undo earlier writes when a later one fails.
-        for (done, (folder, app)) in writes.iter().enumerate() {
-            if let Err(err) = write_json(&folder.join(".contained").join("app.json"), app) {
-                for (app, folder) in &installed {
-                    if writes[..done].iter().any(|(written, _)| written == folder) {
-                        let _ = write_json(&folder.join(".contained").join("app.json"), app);
-                    }
-                }
-                return Err(err);
-            }
-        }
+        let restored = writes.len();
         if replace {
-            self.settings = Settings {
+            // The history from the file knows nothing about these.
+            writes.extend(unclaimed.into_iter().map(|(app, folder)| {
+                let app = AppManifest {
+                    launch_count: 0,
+                    last_launched_at: None,
+                    ..app.clone()
+                };
+                (folder.clone(), app)
+            }));
+        }
+
+        let settings = if replace {
+            Settings {
                 library_dir: self.settings.library_dir.clone(),
                 setup_done: true,
                 ..backup.settings
-            };
-            self.save_settings()?;
-            self.events.clear();
-        }
+            }
+        } else {
+            self.settings.clone()
+        };
+        let mut events = if replace {
+            Vec::new()
+        } else {
+            self.events.clone()
+        };
         for event in backup.events {
-            if !self.events.iter().any(|known| known.id == event.id) {
-                self.events.push(event);
+            if !events.iter().any(|known| known.id == event.id) {
+                events.push(event);
             }
         }
-        self.events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        self.events.truncate(MAX_EVENTS);
-        self.save_events()?;
-        Ok(ImportReport {
-            restored: writes.len(),
-            missing,
-        })
+        events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        events.truncate(MAX_EVENTS);
+
+        let mut files = Vec::new();
+        for (folder, app) in &writes {
+            let file = folder.join(".contained").join("app.json");
+            files.push((file, serde_json::to_vec_pretty(app)?));
+        }
+        files.push((self.settings_path(), serde_json::to_vec_pretty(&settings)?));
+        files.push((self.events_path(), serde_json::to_vec_pretty(&events)?));
+        write_together(files)?;
+        self.settings = settings;
+        self.events = events;
+        Ok(ImportReport { restored, missing })
     }
 
     /// Returns to the first start. Apps and their data stay in the library folder.
     pub fn reset(&mut self) -> Result<()> {
+        self.clear_history()?;
         for name in [
             "settings.json",
             "events.json",
@@ -983,6 +1049,64 @@ impl Manager {
     pub fn store_changelog(&self, releases: &[ReleaseNotes]) -> Result<()> {
         write_json(&self.data_dir.join(CHANGELOG), &releases)
     }
+}
+
+/// The executable gets its permissions changed, so it must not be a link to someone else's file.
+fn write_details(folder: &Path, manifest: &AppManifest) -> Result<()> {
+    make_executable(&folder.join(&manifest.executable))?;
+    write_json(&folder.join(".contained").join("app.json"), manifest)
+}
+
+/// All or nothing: undoes earlier writes when a later one fails.
+fn write_together(files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+    let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for (file, bytes) in files {
+        let before = match fs::read(&file) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        };
+        let written = before
+            .map_err(Error::from)
+            .and_then(|before| atomic_write(&file, &bytes).map(|()| before));
+        match written {
+            Ok(before) => undo.push((file, before)),
+            Err(err) => {
+                // Newest first: a backup can name the same app twice.
+                for (file, before) in undo.into_iter().rev() {
+                    let _ = match before {
+                        Some(bytes) => atomic_write(&file, &bytes),
+                        None => remove_path(&file),
+                    };
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ensure_own_executable(folder: &Path, manifest: &AppManifest) -> Result<()> {
+    if stays_inside(folder, &folder.join(&manifest.executable)) {
+        Ok(())
+    } else {
+        Err(Error::msg(
+            "The executable is a link to a file outside the app folder",
+        ))
+    }
+}
+
+/// One app from a backup, to install it again.
+pub fn saved_app(path: &Path, id: &str) -> Result<(AppManifest, UpdateSource)> {
+    let app = read_backup(path)?
+        .apps
+        .into_iter()
+        .find(|app| app.id == id)
+        .ok_or_else(|| Error::AppNotFound(id.to_string()))?;
+    let source = app
+        .update_source
+        .clone()
+        .ok_or_else(|| Error::msg("This app has no update source configured"))?;
+    Ok((app, source))
 }
 
 /// Reads a backup as untrusted input: every field is checked before anything changes.
@@ -1692,11 +1816,12 @@ mod tests {
             "2.0",
             &[("tool.sh", "2"), ("new.so", "2"), ("prefs.ini", "default")],
         );
+        let third = release("3.0", &[("tool.sh", "3"), ("prefs.ini", "default")]);
 
         let source = UpdateSource::Manifest {
             url: "https://example.test/tool.json".into(),
         };
-        let app = manager.finish_install("Tool", source, first).unwrap();
+        let app = manager.finish_install("Tool", source, None, first).unwrap();
         assert_eq!(
             (app.manifest.id.as_str(), app.manifest.executable.as_str()),
             ("tool", "tool.sh")
@@ -1710,6 +1835,11 @@ mod tests {
         assert_eq!(fs::read(folder.join("prefs.ini")).unwrap(), b"mine");
         assert!(!folder.join("old.so").exists() && !folder.join("sub").exists());
         assert!(folder.join("new.so").exists());
+
+        // The file stays the user's, although 2.0 shipped one with that name.
+        manager.finish_update("tool", third).unwrap();
+        assert_eq!(fs::read(folder.join("prefs.ini")).unwrap(), b"mine");
+        assert!(!folder.join("new.so").exists());
     }
 
     #[test]
@@ -1781,6 +1911,20 @@ mod tests {
         run(&mut manager, "sleep 1 & exit 0");
         assert!(manager.is_running(&id));
         std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(!manager.is_running(&id));
+
+        // Started by hand, with an interpreter option and a relative path.
+        fs::write(&script, "sleep 1; true\n").unwrap();
+        let name = script.file_name().unwrap();
+        let mut by_hand = Command::new("/bin/sh")
+            .arg("-e")
+            .arg(name)
+            .current_dir(script.parent().unwrap())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(manager.is_running(&id));
+        by_hand.wait().unwrap();
         assert!(!manager.is_running(&id));
 
         run(&mut manager, "sleep 1; true");
@@ -1915,7 +2059,9 @@ mod tests {
             .fetcher()
             .fetch("new", None, &source, &mut |_| {})
             .unwrap();
-        let app = manager.finish_install("ripgrep", source, staged).unwrap();
+        let app = manager
+            .finish_install("ripgrep", source, None, staged)
+            .unwrap();
         println!("{} {}", app.manifest.version, app.manifest.executable);
         let exe = Path::new(&app.folder_path).join(&app.manifest.executable);
         assert!(Command::new(exe)
@@ -1981,6 +2127,196 @@ mod tests {
         assert_eq!(after.settings, before.settings);
         assert_eq!(after.apps[0].manifest.category, "Utilities");
         assert_eq!(after.events.len(), before.events.len());
+    }
+
+    #[test]
+    fn replacing_takes_the_launch_history_from_the_file() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let set = |manager: &Manager, id: &str, count: u64| {
+            let (mut app, folder) = manager.load_manifest(id).unwrap();
+            app.launch_count = count;
+            write_json(&folder.join(".contained/app.json"), &app).unwrap();
+        };
+        let count = |manager: &Manager, id: &str| manager.load_manifest(id).unwrap().0.launch_count;
+        add_sample(&mut manager, tmp.path(), "Tool");
+        add_sample(&mut manager, tmp.path(), "Tool");
+        set(&manager, "tool", 1);
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        set(&manager, "tool", 5);
+        manager.delete_app("tool-2", &[]).unwrap();
+        add_sample(&mut manager, tmp.path(), "Later");
+        set(&manager, "later", 7);
+
+        // One "Tool" is installed, so the other one is missing and not restored twice.
+        let report = manager.import(&file, false).unwrap();
+        assert_eq!((report.restored, report.missing.len()), (1, 1));
+        assert_eq!((count(&manager, "tool"), count(&manager, "later")), (5, 7));
+
+        let report = manager.import(&file, true).unwrap();
+        assert_eq!((report.restored, report.missing.len()), (1, 1));
+        assert_eq!((count(&manager, "tool"), count(&manager, "later")), (1, 0));
+
+        manager.reset().unwrap();
+        assert_eq!(count(&manager, "tool"), 0);
+    }
+
+    #[test]
+    fn apps_with_the_same_name_come_back_as_themselves() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        for (id, count) in [("tool", 1), ("tool-2", 2)] {
+            add_sample(&mut manager, tmp.path(), "Tool");
+            let (mut app, folder) = manager.load_manifest(id).unwrap();
+            app.launch_count = count;
+            app.update_source = Some(UpdateSource::Manifest {
+                url: format!("https://example.test/{id}.json"),
+            });
+            write_json(&folder.join(".contained/app.json"), &app).unwrap();
+        }
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        manager.delete_app("tool", &[]).unwrap();
+        manager.delete_app("tool-2", &[]).unwrap();
+
+        let missing = manager.import(&file, false).unwrap().missing;
+        assert_eq!(missing.len(), 2);
+        // An installed app is not reported as failed when only the history cannot be saved.
+        let events = manager.events_path();
+        fs::remove_file(&events).unwrap();
+        fs::create_dir(&events).unwrap();
+        for app in missing.iter().rev() {
+            let (saved, source) = saved_app(&file, &app.id).unwrap();
+            let dir = manager.library_dir().join(STAGING).join(&app.id);
+            fs::create_dir_all(dir.join("content")).unwrap();
+            fs::write(dir.join("content/tool.sh"), "new").unwrap();
+            let staged = Staged::for_test(dir, "9.0");
+            manager
+                .finish_install("Tool", source, Some(saved), staged)
+                .unwrap();
+        }
+        for (id, count) in [("tool", 1), ("tool-2", 2)] {
+            let app = manager.load_manifest(id).unwrap().0;
+            assert_eq!((app.launch_count, app.version.as_str()), (count, "9.0"));
+            assert_eq!(app.executable, "tool.sh");
+        }
+        fs::remove_dir(&events).unwrap();
+        assert!(manager.import(&file, false).unwrap().missing.is_empty());
+    }
+
+    #[test]
+    fn an_app_id_cannot_leave_the_library() {
+        for id in ["../up", "a/b", "a\\b", ".hidden", ""] {
+            assert!(validate_app_id(id).is_err(), "{id}");
+        }
+        // An ordinary folder name on Linux, a drive on Windows.
+        assert_eq!(validate_app_id("C:tool").is_err(), cfg!(windows));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_import_changes_no_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        for name in ["Bare", "Changed", "Locked"] {
+            add_sample(&mut manager, tmp.path(), name);
+        }
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        // In backup order: a folder without details, one with other details, one that fails.
+        let mut backup: serde_json::Value =
+            serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        let apps = backup["apps"].as_array_mut().unwrap();
+        apps.sort_by_key(|app| app["id"].to_string());
+        apps[1]["category"] = "From the backup".into();
+        apps.insert(1, apps[1].clone());
+        fs::write(&file, backup.to_string()).unwrap();
+        let details = |id: &str| manager.library_dir().join(id).join(".contained/app.json");
+        let (bare, changed) = (details("bare"), details("changed"));
+        fs::remove_file(&bare).unwrap();
+        let before = fs::read(&changed).unwrap();
+        let locked = details("locked").parent().unwrap().to_path_buf();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = manager.import(&file, false);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert!(!bare.exists());
+        assert_eq!(fs::read(&changed).unwrap(), before);
+
+        // The history is the last file written.
+        let events = manager.events_path();
+        fs::remove_file(&events).unwrap();
+        fs::create_dir(&events).unwrap();
+        let settings = fs::read(manager.settings_path()).ok();
+        let known = manager.events.len();
+        assert!(manager.import(&file, true).is_err());
+        assert!(!bare.exists() && !manager.settings.setup_done);
+        assert_eq!(fs::read(&changed).unwrap(), before);
+        assert_eq!(fs::read(manager.settings_path()).ok(), settings);
+        assert_eq!(manager.events.len(), known);
+        fs::remove_dir(&events).unwrap();
+        manager.import(&file, false).unwrap();
+        assert!(bare.exists() && fs::read(&changed).unwrap() != before);
+    }
+
+    #[test]
+    fn a_missing_library_is_not_an_empty_one() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        add_sample(&mut manager, tmp.path(), "Away");
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        let before = fs::read(&file).unwrap();
+        fs::rename(manager.library_dir(), tmp.path().join("unplugged")).unwrap();
+        assert!(manager.export(&file).is_err());
+        assert!(manager.import(&file, true).is_err());
+        assert!(manager.clear_history().is_err());
+        assert!(manager.reset().is_err());
+        assert_eq!(fs::read(&file).unwrap(), before);
+        assert!(!manager.bootstrap().unwrap().events.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_executable_cannot_link_outside_its_folder() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let secret = tmp.path().join("secret.txt");
+        fs::write(&secret, "private").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let dropped = manager.library_dir().join("Dropped");
+        for source in [tmp.path().join("downloads/Tool"), dropped] {
+            fs::create_dir_all(&source).unwrap();
+            symlink(tmp.path(), source.join("bin")).unwrap();
+            let tricky = source.join("bin\\secret.txt");
+            fs::write(&tricky, "#!/bin/sh").unwrap();
+            fs::set_permissions(&tricky, fs::Permissions::from_mode(0o755)).unwrap();
+            let path = source.to_string_lossy().to_string();
+            let found = manager.inspect_source(&path).unwrap();
+            assert!(found.executables.is_empty());
+            let input = AddAppInput {
+                source_dir: path,
+                executable: "bin/secret.txt".into(),
+                name: "Tool".into(),
+                description: String::new(),
+                version: "1".into(),
+                category: String::new(),
+                icon: String::new(),
+                color: "#5865f2".into(),
+                data_paths: Vec::new(),
+                update_source: None,
+                args: Vec::new(),
+            };
+            let err = manager.add_app(input).unwrap_err();
+            assert!(err.to_string().contains("outside the app folder"), "{err}");
+        }
+        let mode = fs::metadata(&secret).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(!manager.library_dir().join("tool").exists());
     }
 
     #[test]

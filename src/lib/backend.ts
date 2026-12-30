@@ -33,6 +33,7 @@ export const backend = {
   previewRelease: (source: UpdateSource) => invoke<ReleasePreview>('preview_release', { source }),
   installRelease: (name: string, source: UpdateSource) =>
     invoke<Bootstrap>('install_release', { name, source }),
+  reinstall: (path: string, id: string) => invoke<void>('reinstall', { path, id }),
   installUpdate: (id: string) => invoke<Bootstrap>('install_update', { id }),
   updateSettings: (patch: SettingsPatch) => invoke<Bootstrap>('update_settings', { patch }),
   clearHistory: () => invoke<Bootstrap>('clear_history'),

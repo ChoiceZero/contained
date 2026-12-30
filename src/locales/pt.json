@@ -264,7 +264,7 @@
     "help.keyMove": "Mover-se pela biblioteca",
     "help.keyClose": "Fechar um diálogo",
     "help.problem": "Algo não funciona?",
-    "help.problemText": "Abre um formulário do GitHub no seu navegador. Nada é enviado até você confirmar lá.",
+    "help.problemText": "Abre no navegador um formulário do GitHub já preenchido com a sua versão e o seu sistema. Nada é publicado até você enviar.",
     "help.install.q": "Como adiciono um app?",
     "help.install.a": "Abra Adicionar app. Digite um repositório do GitHub ou o link de um manifesto para instalar uma versão, ou escolha uma pasta ou um executável que você já tem.",
     "help.update.q": "Como funcionam as atualizações?",
@@ -352,6 +352,8 @@
     "The library folder changed during the download. Try again.": "A pasta da biblioteca mudou durante o download. Tente de novo.",
     "The release links '{0}' to a place outside its own folder": "A versão vincula “{0}” a um lugar fora da própria pasta",
     "The release has a folder where you have the file '{0}'. Move the file first.": "A versão tem uma pasta onde você tem o arquivo “{0}”. Mova o arquivo primeiro.",
-    "Contained is already open": "O Contained já está aberto"
+    "Contained is already open": "O Contained já está aberto",
+    "The library folder is not available. Connect its drive or choose another folder first.": "A pasta da biblioteca não está disponível. Conecte a unidade ou escolha outra pasta primeiro.",
+    "The executable is a link to a file outside the app folder": "O executável é um link para um arquivo fora da pasta do app"
   }
 }

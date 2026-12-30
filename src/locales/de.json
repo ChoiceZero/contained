@@ -264,7 +264,7 @@
     "help.keyMove": "In der Bibliothek bewegen",
     "help.keyClose": "Dialog schließen",
     "help.problem": "Funktioniert etwas nicht?",
-    "help.problemText": "Öffnet ein GitHub-Formular in deinem Browser. Gesendet wird erst, wenn du es dort abschickst.",
+    "help.problemText": "Öffnet in deinem Browser ein GitHub-Formular, in dem Version und System schon eingetragen sind. Veröffentlicht wird erst, wenn du es abschickst.",
     "help.install.q": "Wie füge ich eine App hinzu?",
     "help.install.a": "Öffne „App hinzufügen“. Gib ein GitHub-Repository oder einen Manifest-Link ein, um ein Release zu installieren, oder wähle einen vorhandenen Ordner oder eine Programmdatei.",
     "help.update.q": "Wie funktionieren Updates?",
@@ -352,6 +352,8 @@
     "The library folder changed during the download. Try again.": "Der Bibliotheksordner wurde während des Downloads geändert. Versuche es erneut.",
     "The release links '{0}' to a place outside its own folder": "Das Release verknüpft „{0}“ mit einem Ort außerhalb seines eigenen Ordners",
     "The release has a folder where you have the file '{0}'. Move the file first.": "Das Release hat einen Ordner, wo du die Datei „{0}“ hast. Verschiebe zuerst die Datei.",
-    "Contained is already open": "Contained ist bereits geöffnet"
+    "Contained is already open": "Contained ist bereits geöffnet",
+    "The library folder is not available. Connect its drive or choose another folder first.": "Der Bibliotheksordner ist nicht verfügbar. Schließe das Laufwerk an oder wähle zuerst einen anderen Ordner.",
+    "The executable is a link to a file outside the app folder": "Die Programmdatei ist eine Verknüpfung zu einer Datei außerhalb des App-Ordners"
   }
 }

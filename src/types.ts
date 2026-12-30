@@ -221,7 +221,7 @@ export interface ReleasePreview {
 
 export interface ImportReport {
   restored: number;
-  missing: { name: string; updateSource: UpdateSource | null }[];
+  missing: { id: string; name: string; updateSource: UpdateSource | null }[];
 }
 
 export interface ReleaseNotes {

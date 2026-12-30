@@ -23,7 +23,7 @@ let language = 'en';
 /** `null` follows the system. Unknown languages fall back to English. */
 export function setLanguage(choice: string | null): void {
   const wanted = (choice ?? globalThis.navigator?.language ?? 'en').split('-')[0];
-  language = wanted in LOCALES ? wanted : 'en';
+  language = Object.hasOwn(LOCALES, wanted) ? wanted : 'en';
   if (globalThis.document) document.documentElement.lang = language;
 }
 

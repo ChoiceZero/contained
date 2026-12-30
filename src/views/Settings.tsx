@@ -143,7 +143,7 @@ export function BehaviorSettings({ shell }: { shell: Shell }) {
 function DataSettings({ shell }: { shell: Shell }) {
   const [dialog, setDialog] = useState<'history' | 'reset' | null>(null);
   const [file, setFile] = useState<string | null>(null);
-  const [report, setReport] = useState<ImportReport | null>(null);
+  const [report, setReport] = useState<(ImportReport & { file: string }) | null>(null);
 
   const exportBackup = async () => {
     const path = await backend.saveBackup().catch(shell.fail);
@@ -202,11 +202,18 @@ function DataSettings({ shell }: { shell: Shell }) {
           onClose={() => setFile(null)}
           onDone={(result) => {
             setFile(null);
-            setReport(result);
+            setReport({ ...result, file });
           }}
         />
       )}
-      {report && <ReportDialog shell={shell} report={report} onClose={() => setReport(null)} />}
+      {report && (
+        <ReportDialog
+          shell={shell}
+          report={report}
+          onClose={() => setReport(null)}
+          onRetry={(result) => setReport({ ...result, file: report.file })}
+        />
+      )}
     </>
   );
 }
@@ -255,19 +262,36 @@ function ImportDialog({
   );
 }
 
-function ReportDialog({ shell, report, onClose }: { shell: Shell; report: ImportReport; onClose: () => void }) {
+function ReportDialog({
+  shell,
+  report,
+  onClose,
+  onRetry,
+}: {
+  shell: Shell;
+  report: ImportReport & { file: string };
+  onClose: () => void;
+  onRetry: (report: ImportReport) => void;
+}) {
   const installable = report.missing.filter((app) => app.updateSource);
   const installAll = async () => {
     onClose();
-    for (const app of installable) {
-      await shell.run(
-        'new',
-        t('busy.installing'),
-        () => backend.installRelease(app.name, app.updateSource!),
-        t('installed', { name: app.name }),
-      );
-    }
-    shell.go('library');
+    const done = new Set<string>();
+    // Busy with 'data' as a whole, so nobody clears the history that comes back with each app.
+    await shell.run('data', t('data.importing'), async () => {
+      for (const app of installable) {
+        const reinstall = async () => {
+          await backend.reinstall(report.file, app.id);
+          done.add(app.id); // Installed, even if the refresh below fails.
+          return backend.bootstrap();
+        };
+        await shell.run('new', t('busy.installing'), reinstall, t('installed', { name: app.name }));
+      }
+      return backend.bootstrap();
+    });
+    if (done.size < installable.length) {
+      onRetry({ ...report, missing: report.missing.filter((app) => !done.has(app.id)) });
+    } else shell.go('library');
   };
   return (
     <Dialog title={t('data.imported')} onClose={onClose}>
@@ -277,7 +301,7 @@ function ReportDialog({ shell, report, onClose }: { shell: Shell; report: Import
           <p>{t('data.missing', { count: report.missing.length })}</p>
           <ul className="plain">
             {report.missing.map((app) => (
-              <li key={app.name}>
+              <li key={app.id}>
                 {app.name} {!app.updateSource && <span className="muted">({t('source.none')})</span>}
               </li>
             ))}

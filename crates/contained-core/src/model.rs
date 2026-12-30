@@ -393,6 +393,8 @@ pub struct ImportReport {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MissingApp {
+    /// The id in the backup. Names can repeat.
+    pub id: String,
     pub name: String,
     pub update_source: Option<UpdateSource>,
 }

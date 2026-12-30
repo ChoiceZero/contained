@@ -100,6 +100,8 @@ pub fn validate_app_id(id: &str) -> Result<()> {
         || id.contains('/')
         || id.contains('\\')
         || id.contains("..")
+        // Windows reads `C:name` as a path on that drive.
+        || (cfg!(windows) && id.as_bytes().get(1) == Some(&b':'))
     {
         return Err(Error::msg(format!("Invalid app id '{id}'")));
     }
@@ -262,7 +264,15 @@ pub fn list_files(root: &Path) -> Vec<String> {
         .filter(|entry| !entry.file_type().is_dir())
         .filter_map(|entry| {
             let rel = entry.path().strip_prefix(root).ok()?;
-            (!rel.starts_with(".contained")).then(|| rel.to_string_lossy().replace('\\', "/"))
+            let name = rel.to_string_lossy();
+            (!rel.starts_with(".contained")).then(|| {
+                // On Linux a backslash is part of the name.
+                if cfg!(windows) {
+                    name.replace('\\', "/")
+                } else {
+                    name.into_owned()
+                }
+            })
         })
         .collect()
 }

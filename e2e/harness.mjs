@@ -156,6 +156,7 @@ export async function test(steps) {
     if (session) await call('DELETE', '', undefined).catch(() => {});
     driver.kill();
     server.close();
-    rmSync(root, { recursive: true, force: true });
+    // The app may still write for a moment after its window closes.
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
 }
