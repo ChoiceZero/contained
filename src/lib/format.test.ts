@@ -26,4 +26,6 @@ test('release notes lose markup but no content', () => {
   expect(plain('Guide: <https://example.com/a>')).toBe('Guide: https://example.com/a');
   expect(plain('Use `std::vector<int>` and **[docs](https://x.y)**<br>')).toBe('Use std::vector<int> and docs');
   expect(plain('1 < 2 > 0')).toBe('1 < 2 > 0');
+  expect(plain('See [`--help`](https://x.y) and `[a](b)`')).toBe('See --help and [a](b)');
+  expect(plain('Fixed<!-- see `#12` --> <a title="`x`">bug</a>')).toBe('Fixed bug');
 });

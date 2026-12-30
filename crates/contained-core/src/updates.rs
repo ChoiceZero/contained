@@ -488,6 +488,10 @@ fn matches_filter(name: &str, filter: &str) -> bool {
 
 /// Replaces version-like runs (`1.2.3`) with `*`.
 fn filter_for(name: &str) -> String {
+    star_versions(name, |_| true)
+}
+
+fn star_versions(name: &str, mut replace: impl FnMut(&str) -> bool) -> String {
     let mut out = String::new();
     let mut rest = name;
     while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
@@ -496,7 +500,8 @@ fn filter_for(name: &str) -> String {
             .map_or(rest.len(), |len| start + len);
         let run = rest[start..end].trim_end_matches('.');
         out.push_str(&rest[..start]);
-        out.push_str(if run.contains('.') { "*" } else { run });
+        let star = run.contains('.') && replace(run);
+        out.push_str(if star { "*" } else { run });
         rest = &rest[start + run.len()..];
     }
     out + rest
@@ -505,15 +510,26 @@ fn filter_for(name: &str) -> String {
 /// Files that differ only in another number, like `glibc2.17` and `glibc2.28`, keep that number.
 fn unique_filter(name: &str, version: &str, assets: &[GithubAsset]) -> String {
     let filter = filter_for(name);
-    let shared = assets
+    // The tag can say 1.0.0 where the file says 1.0, so numbers that all files share count too.
+    let shared: Vec<Vec<String>> = assets
         .iter()
         .filter(|asset| filter_for(&asset.name) == filter)
-        .count();
-    if shared > 1 {
-        name.replace(version, "*")
-    } else {
-        filter
-    }
+        .map(|asset| {
+            let mut runs = Vec::new();
+            star_versions(&asset.name.replace(version, "*"), |run| {
+                runs.push(run.to_string());
+                true
+            });
+            runs
+        })
+        .collect();
+    let mut index = 0;
+    star_versions(&name.replace(version, "*"), |run| {
+        index += 1;
+        shared
+            .iter()
+            .all(|runs| runs.get(index - 1).is_some_and(|other| other == run))
+    })
 }
 
 fn installable(name: &str) -> bool {
@@ -1277,9 +1293,12 @@ mod tests {
         })
         .into();
         for asset in &assets {
-            let filter = unique_filter(&asset.name, "1.0", &assets);
-            let chosen = select_asset(&assets, Some(&filter), "linux", "x86_64").unwrap();
-            assert_eq!(chosen.name, asset.name, "{filter}");
+            for tag in ["1.0", "1.0.0"] {
+                let filter = unique_filter(&asset.name, tag, &assets);
+                let chosen = select_asset(&assets, Some(&filter), "linux", "x86_64").unwrap();
+                assert_eq!(chosen.name, asset.name, "{filter}");
+                assert!(!filter.contains("-1.0"), "{filter}");
+            }
         }
     }
 

@@ -7,7 +7,7 @@ use contained_core::model::{
     SourceInspection, UpdateAppInput, UpdateCheck, UpdateProgress, UpdateSource,
 };
 use contained_core::storage::PlatformDirs;
-use contained_core::{Error, Manager, Result as CoreResult};
+use contained_core::{saved_app, Error, Manager, Result as CoreResult};
 use tauri::{AppHandle, Emitter, Manager as _, State};
 use tauri_plugin_opener::OpenerExt;
 
@@ -174,7 +174,26 @@ async fn install_release(
         let fetcher = lock(library)?.fetcher();
         let staged = fetcher.fetch("new", None, &source, &mut reporter(app))?;
         let mut manager = lock(library)?;
-        manager.finish_install(&name, source, staged)?;
+        manager.finish_install(&name, source, None, staged)?;
+        manager.bootstrap()
+    })
+    .await
+}
+
+/// Installs an app from a backup again and gives it its saved details.
+#[tauri::command]
+async fn reinstall(
+    app: AppHandle,
+    library: State<'_, Library>,
+    path: PathBuf,
+    id: String,
+) -> Result<Bootstrap, String> {
+    blocking(library, move |library| {
+        let (saved, source) = saved_app(&path, &id)?;
+        let fetcher = lock(library)?.fetcher();
+        let staged = fetcher.fetch("new", None, &source, &mut reporter(app))?;
+        let mut manager = lock(library)?;
+        manager.finish_install(&saved.name.clone(), source, Some(saved), staged)?;
         manager.bootstrap()
     })
     .await
@@ -318,6 +337,7 @@ pub fn run() {
             check_updates,
             preview_release,
             install_release,
+            reinstall,
             install_update,
             update_settings,
             clear_history,

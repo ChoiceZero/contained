@@ -276,22 +276,23 @@ function ReportDialog({
   const installable = report.missing.filter((app) => app.updateSource);
   const installAll = async () => {
     onClose();
-    for (const app of installable) {
-      await shell.run(
-        'new',
-        t('busy.installing'),
-        () => backend.installRelease(app.name, app.updateSource!),
-        t('installed', { name: app.name }),
-      );
-    }
-    // A second import gives the new installs their saved details and lists the ones that failed.
-    let result: ImportReport | undefined;
-    const ok = await shell.run('data', t('data.importing'), async () => {
-      result = await backend.importBackup(report.file, false);
+    const done = new Set<string>();
+    // Busy with 'data' as a whole, so nobody clears the history that comes back with each app.
+    await shell.run('data', t('data.importing'), async () => {
+      for (const app of installable) {
+        const ok = await shell.run(
+          'new',
+          t('busy.installing'),
+          () => backend.reinstall(report.file, app.id),
+          t('installed', { name: app.name }),
+        );
+        if (ok) done.add(app.id);
+      }
       return backend.bootstrap();
     });
-    if (ok && result?.missing.some((app) => app.updateSource)) onRetry(result);
-    else if (ok) shell.go('library');
+    if (done.size < installable.length) {
+      onRetry({ ...report, missing: report.missing.filter((app) => !done.has(app.id)) });
+    } else shell.go('library');
   };
   return (
     <Dialog title={t('data.imported')} onClose={onClose}>
@@ -301,7 +302,7 @@ function ReportDialog({
           <p>{t('data.missing', { count: report.missing.length })}</p>
           <ul className="plain">
             {report.missing.map((app) => (
-              <li key={app.name}>
+              <li key={app.id}>
                 {app.name} {!app.updateSource && <span className="muted">({t('source.none')})</span>}
               </li>
             ))}
