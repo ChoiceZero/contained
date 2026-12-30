@@ -507,27 +507,36 @@ fn star_versions(name: &str, mut replace: impl FnMut(&str) -> bool) -> String {
     out + rest
 }
 
-/// Replaces the version itself, but not digits of a longer number or of a word like `win32`.
+/// Replaces the version itself, but not digits of a longer number. A plain number can also be
+/// part of a word: in `Tool-32-win32` only the first one is the version, in `Tool32` it is.
 fn star_tag(name: &str, version: &str) -> String {
     let digit = |c: char| c.is_ascii_digit();
-    let plain = !version.contains('.');
-    let mut out = String::new();
-    let mut end = 0;
-    for (at, _) in name.match_indices(version) {
-        let (before, after) = (&name[..at], &name[at + version.len()..]);
-        let in_number = before.trim_end_matches('.').ends_with(digit)
-            || after.trim_start_matches('.').starts_with(digit);
-        let in_word = before
-            .trim_end_matches(['v', 'V'])
-            .ends_with(char::is_alphabetic)
-            || after.starts_with(char::is_alphabetic);
-        if !version.is_empty() && !in_number && !(plain && in_word) {
-            out.push_str(&name[end..at]);
-            out.push('*');
-            end = at + version.len();
+    let mut found: Vec<(usize, bool)> = name
+        .match_indices(version)
+        .filter(|_| !version.is_empty())
+        .filter_map(|(at, _)| {
+            let (before, after) = (&name[..at], &name[at + version.len()..]);
+            let in_number = before.trim_end_matches('.').ends_with(digit)
+                || after.trim_start_matches('.').starts_with(digit);
+            let in_word = before
+                .trim_end_matches(['v', 'V'])
+                .ends_with(char::is_alphabetic)
+                || after.starts_with(char::is_alphabetic);
+            (!in_number).then_some((at, in_word))
+        })
+        .collect();
+    if !version.contains('.') {
+        if found.iter().any(|(_, in_word)| !in_word) {
+            found.retain(|(_, in_word)| !in_word);
+        } else {
+            found.truncate(1);
         }
     }
-    out + &name[end..]
+    let mut out = name.to_string();
+    for (at, _) in found.into_iter().rev() {
+        out.replace_range(at..at + version.len(), "*");
+    }
+    out
 }
 
 /// Files that differ only in another number, like `glibc2.17` and `glibc2.28`, keep that number.
@@ -1323,6 +1332,9 @@ mod tests {
             "Lib-@-glibc2.28.zip",
             "App-v@-win32.zip",
             "App-v@-win64.zip",
+            "Kit@.zip",
+            "Kit@-win32.zip",
+            "Kit@-win64.zip",
         ];
         // Tag and version in the file name, now and in the next release.
         for (tag, file, next_tag, next_file) in [

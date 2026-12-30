@@ -976,48 +976,38 @@ impl Manager {
             }));
         }
 
-        // All or nothing: undo earlier writes when a later one fails.
-        let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
-        for (folder, app) in &writes {
-            let file = folder.join(".contained").join("app.json");
-            let before = match fs::read(&file) {
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                other => other.map(Some),
-            };
-            let written = before
-                .map_err(Error::from)
-                .and_then(|before| write_json(&file, app).map(|()| before));
-            match written {
-                Ok(before) => undo.push((file, before)),
-                Err(err) => {
-                    // Newest first: a backup can name the same app twice.
-                    for (file, before) in undo.into_iter().rev() {
-                        let _ = match before {
-                            Some(bytes) => atomic_write(&file, &bytes),
-                            None => remove_path(&file),
-                        };
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        if replace {
-            self.settings = Settings {
+        let settings = if replace {
+            Settings {
                 library_dir: self.settings.library_dir.clone(),
                 setup_done: true,
                 ..backup.settings
-            };
-            self.save_settings()?;
-            self.events.clear();
-        }
+            }
+        } else {
+            self.settings.clone()
+        };
+        let mut events = if replace {
+            Vec::new()
+        } else {
+            self.events.clone()
+        };
         for event in backup.events {
-            if !self.events.iter().any(|known| known.id == event.id) {
-                self.events.push(event);
+            if !events.iter().any(|known| known.id == event.id) {
+                events.push(event);
             }
         }
-        self.events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-        self.events.truncate(MAX_EVENTS);
-        self.save_events()?;
+        events.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+        events.truncate(MAX_EVENTS);
+
+        let mut files = Vec::new();
+        for (folder, app) in &writes {
+            let file = folder.join(".contained").join("app.json");
+            files.push((file, serde_json::to_vec_pretty(app)?));
+        }
+        files.push((self.settings_path(), serde_json::to_vec_pretty(&settings)?));
+        files.push((self.events_path(), serde_json::to_vec_pretty(&events)?));
+        write_together(files)?;
+        self.settings = settings;
+        self.events = events;
         Ok(ImportReport { restored, missing })
     }
 
@@ -1065,6 +1055,34 @@ impl Manager {
 fn write_details(folder: &Path, manifest: &AppManifest) -> Result<()> {
     make_executable(&folder.join(&manifest.executable))?;
     write_json(&folder.join(".contained").join("app.json"), manifest)
+}
+
+/// All or nothing: undoes earlier writes when a later one fails.
+fn write_together(files: Vec<(PathBuf, Vec<u8>)>) -> Result<()> {
+    let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
+    for (file, bytes) in files {
+        let before = match fs::read(&file) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        };
+        let written = before
+            .map_err(Error::from)
+            .and_then(|before| atomic_write(&file, &bytes).map(|()| before));
+        match written {
+            Ok(before) => undo.push((file, before)),
+            Err(err) => {
+                // Newest first: a backup can name the same app twice.
+                for (file, before) in undo.into_iter().rev() {
+                    let _ = match before {
+                        Some(bytes) => atomic_write(&file, &bytes),
+                        None => remove_path(&file),
+                    };
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_own_executable(folder: &Path, manifest: &AppManifest) -> Result<()> {
@@ -2189,10 +2207,11 @@ mod tests {
 
     #[test]
     fn an_app_id_cannot_leave_the_library() {
-        for id in ["C:escape", "../up", "a/b", "a\\b", ".hidden", ""] {
+        for id in ["../up", "a/b", "a\\b", ".hidden", ""] {
             assert!(validate_app_id(id).is_err(), "{id}");
         }
-        assert!(validate_app_id("Tool: Next").is_ok());
+        // An ordinary folder name on Linux, a drive on Windows.
+        assert_eq!(validate_app_id("C:tool").is_err(), cfg!(windows));
     }
 
     #[cfg(unix)]
@@ -2226,6 +2245,19 @@ mod tests {
         assert!(result.is_err());
         assert!(!bare.exists());
         assert_eq!(fs::read(&changed).unwrap(), before);
+
+        // The history is the last file written.
+        let events = manager.events_path();
+        fs::remove_file(&events).unwrap();
+        fs::create_dir(&events).unwrap();
+        let settings = fs::read(manager.settings_path()).ok();
+        let known = manager.events.len();
+        assert!(manager.import(&file, true).is_err());
+        assert!(!bare.exists() && !manager.settings.setup_done);
+        assert_eq!(fs::read(&changed).unwrap(), before);
+        assert_eq!(fs::read(manager.settings_path()).ok(), settings);
+        assert_eq!(manager.events.len(), known);
+        fs::remove_dir(&events).unwrap();
         manager.import(&file, false).unwrap();
         assert!(bare.exists() && fs::read(&changed).unwrap() != before);
     }
