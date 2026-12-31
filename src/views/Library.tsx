@@ -149,6 +149,8 @@ function below(from: HTMLElement, candidates: HTMLElement[]): HTMLElement | unde
 }
 
 export function launch(shell: Shell, app: AppView) {
+  // A double click or the command palette also gets here while the app is being updated.
+  if (shell.busy[app.id]) return;
   const done = t('launched', { name: app.name });
   void shell.run(app.id, t('busy.launching'), () => backend.launchApp(app.id), done);
 }

@@ -51,13 +51,21 @@ function dayKey(date: Date): string {
   return `${year}-${month}-${day}`;
 }
 
-/** Splits a command line on spaces, keeping "quoted parts" together. */
+/** Splits a command line on spaces, keeping `"quoted parts"` and `--name="quoted parts"` together. */
 export function splitArgs(text: string): string[] {
-  return (text.match(/"[^"]*"|\S+/g) ?? []).map((part) => part.replace(/^"(.*)"$/, '$1'));
+  // Inside quotes, two quotes stand for one.
+  return (text.match(/(?:[^\s"=]+=)?"(?:[^"]|"")*"|\S+/g) ?? []).map((part) =>
+    part.replace(/^([^\s"=]+=)?"([^]*)"$/, (_, name = '', value) => name + value.replaceAll('""', '"')),
+  );
 }
 
 export function joinArgs(args: string[]): string {
-  return args.map((arg) => (/\s/.test(arg) ? `"${arg}"` : arg)).join(' ');
+  return args
+    .map((arg) => {
+      const read = splitArgs(arg);
+      return read.length === 1 && read[0] === arg ? arg : `"${arg.replaceAll('"', '""')}"`;
+    })
+    .join(' ');
 }
 
 /** Launches per local day, oldest first, ending today. */

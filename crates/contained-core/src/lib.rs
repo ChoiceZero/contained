@@ -6,11 +6,15 @@ pub mod updates;
 pub mod util;
 
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use reqwest::blocking::Client;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
 
 pub use crate::error::{Error, Result};
 use crate::model::{
@@ -130,6 +134,9 @@ impl Manager {
             },
         );
         self.events.truncate(MAX_EVENTS);
+        // What happened stays done. An error here would invite a second try, and the next
+        // change saves the history again.
+        let _ = self.save_events();
     }
 
     fn is_running(&mut self, app_id: &str) -> bool {
@@ -425,9 +432,6 @@ impl Manager {
             &manifest.name,
             format!("Added {} to the library", manifest.name),
         );
-        // The app is installed. An error here would invite a second install, and the next
-        // change saves the history again.
-        let _ = self.save_events();
         self.app_view(manifest, folder)
     }
 
@@ -556,6 +560,13 @@ impl Manager {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        #[cfg(target_os = "linux")]
+        for (name, value) in appimage_leftovers(std::env::vars_os().collect()) {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -572,7 +583,8 @@ impl Manager {
         if self.settings.statistics {
             manifest.launch_count += 1;
             manifest.last_launched_at = Some(now_rfc3339());
-            write_json(&folder.join(".contained").join("app.json"), &manifest)?;
+            // The app runs already, also from a library that is read-only.
+            let _ = write_json(&folder.join(".contained").join("app.json"), &manifest);
         }
         self.push_event(
             "launched",
@@ -580,7 +592,6 @@ impl Manager {
             &manifest.name,
             format!("Launched {}", manifest.name),
         );
-        self.save_events()?;
         Ok(self.app_view(manifest, &folder))
     }
 
@@ -599,7 +610,6 @@ impl Manager {
                     format!("Unhid {}", manifest.name)
                 },
             );
-            self.save_events()?;
         }
         Ok(self.app_view(manifest, &folder))
     }
@@ -627,19 +637,26 @@ impl Manager {
             self.guard_external_path(Path::new(&entry.path))?;
             targets.push(PathBuf::from(&entry.path));
         }
-        remove_path(&folder)?;
-        for target in targets {
-            remove_path(&target)?;
+        // Moving is all or nothing. Deleting in place could stop halfway, for example at a file
+        // that is open on Windows, and leave a broken app.
+        let trash = self.library_dir().join(STAGING).join(new_id());
+        fs::create_dir_all(self.library_dir().join(STAGING))?;
+        fs::rename(&folder, &trash)?;
+        if let Err(err) = targets.iter().try_for_each(|target| remove_path(target)) {
+            // Back in the library, so the user can try again.
+            fs::rename(&trash, &folder)?;
+            return Err(err);
         }
+        // The next start removes what is left.
+        let _ = remove_path(&trash);
         self.update_checks.retain(|check| check.app_id != app_id);
-        self.save_checks()?;
+        let _ = self.save_checks();
         self.push_event(
             "deleted",
             None,
             &manifest.name,
             format!("Deleted {} from the library", manifest.name),
         );
-        self.save_events()?;
         Ok(())
     }
 
@@ -713,7 +730,6 @@ impl Manager {
                     manifest.name
                 ),
             );
-            self.save_events()?;
         }
         Ok(())
     }
@@ -773,6 +789,12 @@ impl Manager {
             updates::pick_executable(content, &manifest.name, Some(&manifest.executable))?;
         updates::record_shipped(content)?;
         updates::carry_over(&manifest, &folder, content)?;
+        // The user can have picked a file of their own, like a start script, which came along.
+        let executable = if updates::is_own_file(content, &manifest.executable) {
+            manifest.executable.clone()
+        } else {
+            executable
+        };
         make_executable(&content.join(&executable))?;
         let previous =
             std::mem::replace(&mut manifest.version, staged.release.latest_version.clone());
@@ -789,7 +811,6 @@ impl Manager {
                 manifest.name, manifest.version
             ),
         );
-        self.save_events()?;
         Ok(self.app_view(manifest, &folder))
     }
 
@@ -822,10 +843,13 @@ impl Manager {
                 ));
             }
             fs::create_dir_all(&expanded)?;
-            updates::recover(&expanded)?;
-            if !self.settings.setup_done && expanded != self.library_dir() {
-                // Only removes the default folder while it is still empty.
-                let _ = fs::remove_dir(self.library_dir());
+            if expanded != self.library_dir() {
+                // Not for the current library, where it would remove a running download.
+                updates::recover(&expanded)?;
+                if !self.settings.setup_done {
+                    // Only removes the default folder while it is still empty.
+                    let _ = fs::remove_dir(self.library_dir());
+                }
             }
             self.settings.library_dir = expanded.to_string_lossy().to_string();
         }
@@ -916,6 +940,7 @@ impl Manager {
         let (installed, _) = self.load_apps()?;
         let mut writes: Vec<(PathBuf, AppManifest)> = Vec::new();
         let mut missing = Vec::new();
+        let mut other_source = Vec::new();
         // Apps the backup does not know by id. A saved app may claim one of them by name.
         let mut unclaimed: Vec<&InstalledApp> = installed
             .iter()
@@ -930,6 +955,9 @@ impl Manager {
                 only.then(|| unclaimed.remove(index))
             });
             if let Some((app, folder)) = current {
+                if app.update_source != saved.update_source {
+                    other_source.push(app.id.clone());
+                }
                 let merged = AppManifest {
                     // These describe the files on disk, which a backup does not change.
                     id: app.id.clone(),
@@ -1008,6 +1036,9 @@ impl Manager {
         write_together(files)?;
         self.settings = settings;
         self.events = events;
+        self.update_checks
+            .retain(|check| !other_source.contains(&check.app_id));
+        let _ = self.save_checks();
         Ok(ImportReport { restored, missing })
     }
 
@@ -1030,11 +1061,8 @@ impl Manager {
     /// The last check for a new Contained, if it is less than a day old.
     pub fn recent_self_check(&self) -> Option<UpdateCheck> {
         let check: UpdateCheck = read_json(&self.data_dir.join(SELF_UPDATE)).ok()??;
-        let age = chrono::Utc::now()
-            - chrono::DateTime::parse_from_rfc3339(&check.checked_at)
-                .ok()?
-                .to_utc();
-        (age < chrono::Duration::days(1)).then_some(check)
+        let checked = OffsetDateTime::parse(&check.checked_at, &Rfc3339).ok()?;
+        (OffsetDateTime::now_utc() - checked < Duration::days(1)).then_some(check)
     }
 
     pub fn store_self_check(&self, check: &UpdateCheck) -> Result<()> {
@@ -1049,6 +1077,38 @@ impl Manager {
     pub fn store_changelog(&self, releases: &[ReleaseNotes]) -> Result<()> {
         write_json(&self.data_dir.join(CHANGELOG), &releases)
     }
+}
+
+/// The AppImage of Contained runs with its own libraries, theme and window system. Other apps
+/// break with those, so this lists what to change (or remove) for them. Empty in other builds.
+#[cfg(target_os = "linux")]
+fn appimage_leftovers(vars: Vec<(OsString, OsString)>) -> Vec<(OsString, Option<OsString>)> {
+    let Some(mount) = vars.iter().find(|(name, _)| name == "APPDIR") else {
+        return Vec::new();
+    };
+    let mount = PathBuf::from(&mount.1);
+    let set_by_appimage = [
+        "APPDIR",
+        "APPIMAGE",
+        "ARGV0",
+        "OWD",
+        "GDK_BACKEND",
+        "GTK_THEME",
+    ];
+    let mut changes = Vec::new();
+    for (name, value) in vars {
+        let (inside, others): (Vec<_>, Vec<_>) =
+            std::env::split_paths(&value).partition(|path| path.starts_with(&mount));
+        if set_by_appimage.iter().any(|own| name == *own) {
+            changes.push((name, None));
+        } else if !inside.is_empty() {
+            // An empty entry in a search path means the current folder.
+            let others = others.into_iter().filter(|path| path != Path::new(""));
+            let rest = std::env::join_paths(others).unwrap_or_default();
+            changes.push((name, Some(rest).filter(|rest| !rest.is_empty())));
+        }
+    }
+    changes
 }
 
 /// The executable gets its permissions changed, so it must not be a link to someone else's file.
@@ -1799,29 +1859,25 @@ mod tests {
     fn installs_new_app_and_drops_only_shipped_files_on_update() {
         let tmp = TempDir::new().unwrap();
         let mut manager = make_manager(tmp.path());
-        let release = |version: &str, files: &[(&str, &str)]| {
-            let dir = manager.library_dir().join(STAGING).join(version);
-            for (name, body) in files {
-                let path = dir.join("content").join(name);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, body).unwrap();
-            }
-            Staged::for_test(dir, version)
-        };
-        let first = release(
+        let first = staged(
+            &manager,
             "1.0",
             &[("tool.sh", "1"), ("old.so", "1"), ("sub/a.txt", "1")],
         );
-        let second = release(
+        let second = staged(
+            &manager,
             "2.0",
             &[("tool.sh", "2"), ("new.so", "2"), ("prefs.ini", "default")],
         );
-        let third = release("3.0", &[("tool.sh", "3"), ("prefs.ini", "default")]);
+        let third = staged(
+            &manager,
+            "3.0",
+            &[("tool.sh", "3"), ("prefs.ini", "default")],
+        );
 
-        let source = UpdateSource::Manifest {
-            url: "https://example.test/tool.json".into(),
-        };
-        let app = manager.finish_install("Tool", source, None, first).unwrap();
+        let app = manager
+            .finish_install("Tool", manifest_source(), None, first)
+            .unwrap();
         assert_eq!(
             (app.manifest.id.as_str(), app.manifest.executable.as_str()),
             ("tool", "tool.sh")
@@ -1990,7 +2046,7 @@ mod tests {
         );
         // Neighbours of an AppImage stay out of the library.
         assert_eq!(
-            util::list_files(Path::new(&added[1].folder_path)),
+            util::list_files(Path::new(&added[1].folder_path)).unwrap(),
             ["Pix-1.4.2-x86_64.AppImage"]
         );
         assert!(manager.bootstrap().unwrap().unmanaged.is_empty());
@@ -2370,5 +2426,203 @@ mod tests {
         fs::rename(manager.library_dir(), tmp.path().join("unplugged")).unwrap();
         let boot = make_manager(tmp.path()).bootstrap().unwrap();
         assert!(boot.library.missing && boot.apps.is_empty());
+    }
+
+    /// A release waiting in the library, as [`Fetcher::fetch`] leaves it.
+    fn staged(manager: &Manager, version: &str, files: &[(&str, &str)]) -> Staged {
+        let dir = manager.library_dir().join(STAGING).join(version);
+        for (name, body) in files {
+            let path = dir.join("content").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        Staged::for_test(dir, version)
+    }
+
+    fn manifest_source() -> UpdateSource {
+        UpdateSource::Manifest {
+            url: "https://example.test/tool.json".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_folders_can_be_updated_and_deleted() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let folder = PathBuf::from(add_sample(&mut manager, tmp.path(), "Sealed").folder_path);
+        let seal = |folder: &Path| {
+            fs::create_dir_all(folder.join("lib")).unwrap();
+            fs::write(folder.join("lib/a.so"), "x").unwrap();
+            fs::set_permissions(folder.join("lib"), fs::Permissions::from_mode(0o555)).unwrap();
+        };
+        let names = |manager: &Manager| -> Vec<String> {
+            let entries = fs::read_dir(manager.library_dir()).unwrap();
+            let name = |e: fs::DirEntry| e.file_name().to_string_lossy().into_owned();
+            entries.map(|e| name(e.unwrap())).collect()
+        };
+        seal(&folder);
+        let update = staged(&manager, "2.0", &[("bin/app", "2")]);
+        manager.finish_update("sealed", update).unwrap();
+        assert!(!names(&manager).iter().any(|name| name.contains("backup")));
+        manager.delete_app("sealed", &[]).unwrap();
+        assert!(!folder.exists());
+
+        // Leftovers that cannot be removed must not stop the next start.
+        let stuck = manager.library_dir().join(".contained-backup-1234abcd-old");
+        fs::create_dir_all(manager.library_dir().join("old")).unwrap();
+        seal(&stuck);
+        make_manager(tmp.path());
+        assert!(!stuck.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_delete_keeps_the_whole_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let folder = PathBuf::from(add_sample(&mut manager, tmp.path(), "Stuck").folder_path);
+        let before = util::list_files(&folder).unwrap();
+        // Nothing can leave this library, as on Windows while a file of the app is open.
+        fs::set_permissions(manager.library_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+        let result = manager.delete_app("stuck", &[]);
+        fs::set_permissions(manager.library_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(util::list_files(&folder).unwrap(), before);
+        assert_eq!(manager.bootstrap().unwrap().apps.len(), 1);
+    }
+
+    #[test]
+    fn a_finished_change_is_no_error_when_history_cannot_be_saved() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        add_sample(&mut manager, tmp.path(), "Done");
+        fs::remove_file(manager.events_path()).unwrap();
+        fs::create_dir(manager.events_path()).unwrap();
+        let update = staged(&manager, "2.0", &[("bin/app", "2")]);
+        manager.finish_update("done", update).unwrap();
+        manager.delete_app("done", &[]).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_update_skips_sockets_but_never_drops_unreadable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let folder = PathBuf::from(add_sample(&mut manager, tmp.path(), "Chatty").folder_path);
+        // A crashed app leaves its socket behind.
+        for socket in ["data/ipc.sock", "main.sock"] {
+            std::os::unix::net::UnixListener::bind(folder.join(socket)).unwrap();
+        }
+        let update = staged(&manager, "2.0", &[("bin/app", "2")]);
+        manager.finish_update("chatty", update).unwrap();
+        assert_eq!(
+            fs::read(folder.join("data/notes.txt")).unwrap(),
+            b"user notes"
+        );
+
+        let private = folder.join("private");
+        fs::create_dir(&private).unwrap();
+        fs::write(private.join("save.db"), "mine").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let update = staged(&manager, "3.0", &[("bin/app", "3")]);
+        let result = manager.finish_update("chatty", update);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(private.join("save.db")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn an_update_keeps_the_users_own_start_script() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let first = staged(&manager, "1.0", &[("tool.sh", "1")]);
+        let app = manager
+            .finish_install("Tool", manifest_source(), None, first)
+            .unwrap();
+        let folder = PathBuf::from(&app.folder_path);
+        fs::write(folder.join("mine.sh"), "wrapper").unwrap();
+        let (mut manifest, _) = manager.load_manifest("tool").unwrap();
+        manifest.executable = "mine.sh".into();
+        write_json(&folder.join(".contained/app.json"), &manifest).unwrap();
+
+        let second = staged(&manager, "2.0", &[("tool.sh", "2")]);
+        let app = manager.finish_update("tool", second).unwrap();
+        assert_eq!(app.manifest.executable, "mine.sh");
+        assert_eq!(fs::read(folder.join("mine.sh")).unwrap(), b"wrapper");
+    }
+
+    #[test]
+    fn choosing_the_same_library_keeps_a_running_download() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let download = staged(&manager, "1.0", &[("tool.sh", "1")]);
+        manager
+            .update_settings(SettingsPatch {
+                library_dir: Some(manager.library_dir().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        manager
+            .finish_install("Tool", manifest_source(), None, download)
+            .unwrap();
+    }
+
+    #[test]
+    fn an_import_forgets_checks_of_the_old_source() {
+        let tmp = TempDir::new().unwrap();
+        let mut manager = make_manager(tmp.path());
+        let first = staged(&manager, "1.0", &[("tool.sh", "1")]);
+        manager
+            .finish_install("Tool", manifest_source(), None, first)
+            .unwrap();
+        let file = tmp.path().join("backup.json");
+        manager.export(&file).unwrap();
+        let check: UpdateCheck = serde_json::from_value(serde_json::json!({
+            "appId": "tool", "currentVersion": "1.0", "latestVersion": "2.0", "available": true,
+            "assetUrl": "https://example.test/tool.zip", "checkedAt": now_rfc3339(),
+        }))
+        .unwrap();
+        manager.store_checks(vec![check]).unwrap();
+        let available = |manager: &Manager| manager.bootstrap().unwrap().library.updates_available;
+        manager.import(&file, false).unwrap();
+        assert_eq!(available(&manager), 1);
+        let moved = fs::read_to_string(&file)
+            .unwrap()
+            .replace("tool.json", "new.json");
+        fs::write(&file, moved).unwrap();
+        manager.import(&file, false).unwrap();
+        assert_eq!(available(&manager), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn apps_do_not_inherit_the_appimage_environment() {
+        let vars = |list: &[(&str, &str)]| -> Vec<(OsString, OsString)> {
+            let own = |(name, value): &(&str, &str)| (name.into(), value.into());
+            list.iter().map(own).collect()
+        };
+        let inherited = [
+            ("HOME", "/home/u"),
+            ("PROXY", "http://127.0.0.1:80"),
+            ("GTK_THEME", "Adwaita:light"),
+            ("PATH", "/m/usr/bin:/usr/bin:/mine"),
+            ("LD_LIBRARY_PATH", "/m/usr/lib/:"),
+        ];
+        assert!(appimage_leftovers(vars(&inherited)).is_empty());
+        let mut inherited = inherited.to_vec();
+        inherited.push(("APPDIR", "/m"));
+        assert_eq!(
+            appimage_leftovers(vars(&inherited)),
+            [
+                ("GTK_THEME".into(), None),
+                ("PATH".into(), Some("/usr/bin:/mine".into())),
+                ("LD_LIBRARY_PATH".into(), None),
+                ("APPDIR".into(), None),
+            ]
+        );
     }
 }

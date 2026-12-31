@@ -6,8 +6,13 @@ test('formats sizes', () => {
 });
 
 test('launch arguments survive a round trip', () => {
-  const args = ['--home', 'My Data/x', '-v'];
+  const args = ['--home', 'My Data/x', '-v', '--at=My Data/x', '{"a":1}', 'say "hi" now', '"quoted"', 'x="y z"', 'a"b c', '"'];
   expect(splitArgs(joinArgs(args))).toEqual(args);
+  expect(joinArgs(args.slice(0, 5))).toBe('--home "My Data/x" -v "--at=My Data/x" {"a":1}');
+});
+
+test('quotes also work after a name', () => {
+  expect(splitArgs('--at="My Data/x" -v  "C:\\My Dir\\"')).toEqual(['--at=My Data/x', '-v', 'C:\\My Dir\\']);
 });
 
 test('counts launches per day, including empty days', () => {

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::util::list_files;
+use walkdir::WalkDir;
 
 /// One running program. Only filled in on Linux.
 pub struct Process {
@@ -119,13 +119,18 @@ pub fn uses_folder(processes: &[Process], folder: &Path) -> bool {
 
 /// Windows refuses to open a program for writing while it runs (ERROR_SHARING_VIOLATION).
 fn has_locked_program(folder: &Path) -> bool {
-    list_files(folder)
-        .iter()
-        .filter(|file| file.to_lowercase().ends_with(".exe"))
+    WalkDir::new(folder)
+        .into_iter()
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.into_path())
+        .filter(|file| {
+            file.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        })
         .any(|file| {
             fs::OpenOptions::new()
                 .write(true)
-                .open(folder.join(file))
+                .open(file)
                 .is_err_and(|err| err.raw_os_error() == Some(32))
         })
 }

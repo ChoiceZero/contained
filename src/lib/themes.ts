@@ -3,7 +3,6 @@ import type { Key } from './i18n';
 export interface ThemeMeta {
   id: string;
   name: string;
-  kind: 'dark' | 'light';
   swatch: [string, string, string];
 }
 
@@ -11,31 +10,26 @@ export const THEMES: ThemeMeta[] = [
   {
     id: 'midnight',
     name: 'Midnight',
-    kind: 'dark',
     swatch: ['#0d0e11', '#6e6ade', '#e8e9ed'],
   },
   {
     id: 'graphite',
     name: 'Graphite',
-    kind: 'dark',
     swatch: ['#121212', '#d4d4d8', '#f4f4f5'],
   },
   {
     id: 'fjord',
     name: 'Fjord',
-    kind: 'dark',
     swatch: ['#0f1722', '#38bdf8', '#e2e8f0'],
   },
   {
     id: 'ember',
     name: 'Ember',
-    kind: 'dark',
     swatch: ['#171210', '#f97316', '#f5ebe6'],
   },
   {
     id: 'daylight',
     name: 'Daylight',
-    kind: 'light',
     swatch: ['#f7f7f8', '#5b5bd6', '#1c1d21'],
   },
 ];

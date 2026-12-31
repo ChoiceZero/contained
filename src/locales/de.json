@@ -316,6 +316,7 @@
     "No public repository found at {0}": "Kein öffentliches Repository unter {0} gefunden",
     "GitHub's hourly request limit is reached. Try again later.": "Das stündliche Anfragelimit von GitHub ist erreicht. Versuche es später erneut.",
     "GitHub returned an error ({0})": "GitHub hat einen Fehler gemeldet ({0})",
+    "No published releases found for {0} (prereleases are ignored)": "Keine veröffentlichten Releases für {0} gefunden (Vorabversionen zählen nicht)",
     "No published releases found for {0}": "Keine veröffentlichten Releases für {0} gefunden",
     "Manifest request returned {0}": "Die Manifest-Anfrage ergab {0}",
     "Manifest is missing a version": "Im Manifest fehlt die Version",
@@ -354,6 +355,12 @@
     "The release has a folder where you have the file '{0}'. Move the file first.": "Das Release hat einen Ordner, wo du die Datei „{0}“ hast. Verschiebe zuerst die Datei.",
     "Contained is already open": "Contained ist bereits geöffnet",
     "The library folder is not available. Connect its drive or choose another folder first.": "Der Bibliotheksordner ist nicht verfügbar. Schließe das Laufwerk an oder wähle zuerst einen anderen Ordner.",
-    "The executable is a link to a file outside the app folder": "Die Programmdatei ist eine Verknüpfung zu einer Datei außerhalb des App-Ordners"
+    "The executable is a link to a file outside the app folder": "Die Programmdatei ist eine Verknüpfung zu einer Datei außerhalb des App-Ordners",
+    "Path must be relative to the app folder": "Der Pfad muss relativ zum App-Ordner sein",
+    "Path must not contain '..'": "Der Pfad darf „..“ nicht enthalten",
+    "Path cannot point at the app folder itself": "Der Pfad darf nicht der App-Ordner selbst sein",
+    "The .contained folder is reserved for Contained metadata": "Der Ordner .contained ist für die Daten von Contained reserviert",
+    "Could not read {0}: {1}": "{0} konnte nicht gelesen werden: {1}",
+    "Cannot copy {0}: it is a link to another folder": "{0} kann nicht kopiert werden: Es ist eine Verknüpfung zu einem anderen Ordner"
   }
 }
