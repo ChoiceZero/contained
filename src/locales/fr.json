@@ -316,6 +316,7 @@
     "No public repository found at {0}": "Aucun dépôt public trouvé à {0}",
     "GitHub's hourly request limit is reached. Try again later.": "La limite horaire de requêtes de GitHub est atteinte. Réessayez plus tard.",
     "GitHub returned an error ({0})": "GitHub a renvoyé une erreur ({0})",
+    "No published releases found for {0} (prereleases are ignored)": "Aucune version publiée pour {0} (sans compter les préversions)",
     "No published releases found for {0}": "Aucune version publiée trouvée pour {0}",
     "Manifest request returned {0}": "La requête du manifeste a renvoyé {0}",
     "Manifest is missing a version": "La version manque dans le manifeste",
@@ -354,6 +355,12 @@
     "The release has a folder where you have the file '{0}'. Move the file first.": "La version contient un dossier là où vous avez le fichier « {0} ». Déplacez d’abord le fichier.",
     "Contained is already open": "Contained est déjà ouvert",
     "The library folder is not available. Connect its drive or choose another folder first.": "Le dossier de la bibliothèque n’est pas disponible. Branchez son disque ou choisissez d’abord un autre dossier.",
-    "The executable is a link to a file outside the app folder": "L’exécutable est un lien vers un fichier hors du dossier de l’app"
+    "The executable is a link to a file outside the app folder": "L’exécutable est un lien vers un fichier hors du dossier de l’app",
+    "Path must be relative to the app folder": "Le chemin doit être relatif au dossier de l’app",
+    "Path must not contain '..'": "Le chemin ne peut pas contenir « .. »",
+    "Path cannot point at the app folder itself": "Le chemin ne peut pas être le dossier de l’app lui-même",
+    "The .contained folder is reserved for Contained metadata": "Le dossier .contained est réservé aux données de Contained",
+    "Could not read {0}: {1}": "Impossible de lire {0} : {1}",
+    "Cannot copy {0}: it is a link to another folder": "Impossible de copier {0} : c’est un lien vers un autre dossier"
   }
 }

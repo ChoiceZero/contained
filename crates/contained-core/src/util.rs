@@ -2,14 +2,19 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chrono::{SecondsFormat, Utc};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::error::{Error, Result};
 
 pub fn now_rfc3339() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    let now = OffsetDateTime::now_utc();
+    now.replace_nanosecond(0)
+        .unwrap_or(now)
+        .format(&Rfc3339)
+        .expect("the current year has four digits")
 }
 
 pub fn new_id() -> String {
@@ -136,22 +141,17 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp = path.with_extension(format!("tmp-{}", short_id()));
-    {
-        let mut file = fs::File::create(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
+    let written = fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        // Replaces an existing file on every system. If that fails, the old file stays.
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    if let Err(first) = fs::rename(&tmp, path) {
-        // Windows refuses to rename over an existing file.
-        if path.exists() {
-            fs::remove_file(path)?;
-            fs::rename(&tmp, path)?;
-        } else {
-            let _ = fs::remove_file(&tmp);
-            return Err(first.into());
-        }
-    }
-    Ok(())
+    Ok(written?)
 }
 
 pub fn display_path(path: &Path, home: &Path) -> String {
@@ -186,20 +186,38 @@ pub fn remove_path(path: &Path) -> Result<()> {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return Ok(());
     };
-    if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)?;
-    } else {
-        fs::remove_file(path)?;
+    if !meta.is_dir() {
+        return Ok(fs::remove_file(path)?);
     }
-    Ok(())
+    let removed = fs::remove_dir_all(path);
+    // On Unix the files of a read-only folder cannot be removed.
+    #[cfg(unix)]
+    if removed
+        .as_ref()
+        .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied)
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for entry in WalkDir::new(path)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+        {
+            if entry.file_type().is_dir() {
+                let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+            }
+        }
+        return Ok(fs::remove_dir_all(path)?);
+    }
+    Ok(removed?)
 }
 
 /// Copies one file or symlink, creating parent folders. Symlinks stay symlinks on Unix.
+/// Sockets and pipes hold no data, cannot be copied, and are left out.
 pub fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::symlink_metadata(src)?.file_type().is_symlink() {
+    let kind = fs::symlink_metadata(src)?.file_type();
+    if kind.is_symlink() {
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(fs::read_link(src)?, dst)?;
@@ -213,6 +231,8 @@ pub fn copy_entry(src: &Path, dst: &Path) -> Result<()> {
                 src.display()
             )));
         }
+    } else if !kind.is_file() {
+        return Ok(());
     }
     fs::copy(src, dst)?;
     Ok(())
@@ -256,25 +276,24 @@ pub fn copy_path(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Every file below `root` as a `/`-separated relative path, without Contained metadata.
-pub fn list_files(root: &Path) -> Vec<String> {
-    WalkDir::new(root)
-        .min_depth(1)
-        .into_iter()
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| !entry.file_type().is_dir())
-        .filter_map(|entry| {
-            let rel = entry.path().strip_prefix(root).ok()?;
-            let name = rel.to_string_lossy();
-            (!rel.starts_with(".contained")).then(|| {
-                // On Linux a backslash is part of the name.
-                if cfg!(windows) {
-                    name.replace('\\', "/")
-                } else {
-                    name.into_owned()
-                }
-            })
-        })
-        .collect()
+/// Fails when a folder cannot be read, because callers would take its files for absent.
+pub fn list_files(root: &Path) -> Result<Vec<String>> {
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root).min_depth(1) {
+        let entry = entry.map_err(|err| Error::msg(format!("Could not read {root:?}: {err}")))?;
+        let rel = entry.path().strip_prefix(root).unwrap_or(Path::new(""));
+        if entry.file_type().is_dir() || rel.starts_with(".contained") {
+            continue;
+        }
+        let name = rel.to_string_lossy();
+        // On Linux a backslash is part of the name.
+        files.push(if cfg!(windows) {
+            name.replace('\\', "/")
+        } else {
+            name.into_owned()
+        });
+    }
+    Ok(files)
 }
 
 /// Downloaded and copied binaries often arrive without the executable bit.

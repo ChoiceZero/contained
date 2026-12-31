@@ -316,6 +316,7 @@
     "No public repository found at {0}": "No hay ningún repositorio público en {0}",
     "GitHub's hourly request limit is reached. Try again later.": "Se alcanzó el límite de solicitudes por hora de GitHub. Inténtalo más tarde.",
     "GitHub returned an error ({0})": "GitHub devolvió un error ({0})",
+    "No published releases found for {0} (prereleases are ignored)": "No hay versiones publicadas de {0} (sin contar las preliminares)",
     "No published releases found for {0}": "No hay versiones publicadas de {0}",
     "Manifest request returned {0}": "La solicitud del manifiesto devolvió {0}",
     "Manifest is missing a version": "Al manifiesto le falta la versión",
@@ -354,6 +355,12 @@
     "The release has a folder where you have the file '{0}'. Move the file first.": "La versión tiene una carpeta donde tú tienes el archivo «{0}». Mueve antes el archivo.",
     "Contained is already open": "Contained ya está abierto",
     "The library folder is not available. Connect its drive or choose another folder first.": "La carpeta de la biblioteca no está disponible. Conecta su unidad o elige antes otra carpeta.",
-    "The executable is a link to a file outside the app folder": "El ejecutable es un enlace a un archivo fuera de la carpeta de la app"
+    "The executable is a link to a file outside the app folder": "El ejecutable es un enlace a un archivo fuera de la carpeta de la app",
+    "Path must be relative to the app folder": "La ruta debe ser relativa a la carpeta de la app",
+    "Path must not contain '..'": "La ruta no puede contener «..»",
+    "Path cannot point at the app folder itself": "La ruta no puede ser la propia carpeta de la app",
+    "The .contained folder is reserved for Contained metadata": "La carpeta .contained está reservada para los datos de Contained",
+    "Could not read {0}: {1}": "No se pudo leer {0}: {1}",
+    "Cannot copy {0}: it is a link to another folder": "No se puede copiar {0}: es un enlace a otra carpeta"
   }
 }

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use reqwest::blocking::Client;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -136,10 +136,18 @@ fn version_parts(raw: &str) -> (Vec<u64>, Option<String>) {
     (nums, pre)
 }
 
-/// `nightly.10` is newer than `nightly.9`.
+/// `nightly.10` is newer than `nightly.9`, and `rc10` than `rc9`.
 fn compare_prereleases(a: &str, b: &str) -> Ordering {
-    let part = |raw: &str| (raw.parse::<u64>().ok(), raw.to_string());
-    a.split('.').map(part).cmp(b.split('.').map(part))
+    let parts = |raw: &str| -> Vec<(Option<u64>, String)> {
+        let chars: Vec<char> = raw.chars().collect();
+        chars
+            .chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit())
+            .map(|run| run.iter().filter(|c| !"._-".contains(**c)).collect())
+            .filter(|run: &String| !run.is_empty())
+            .map(|run| (run.parse().ok(), run))
+            .collect()
+    };
+    parts(a).cmp(&parts(b))
 }
 
 pub fn compare_versions(a: &str, b: &str) -> Ordering {
@@ -377,21 +385,9 @@ fn asset_score(name: &str, os: &str, arch: &str) -> i32 {
         AssetKind::Other => return -1000,
     };
 
-    let linux_tokens = ["linux", "ubuntu", "appimage"];
-    let windows_tokens = [
-        "windows",
-        "win64",
-        "win32",
-        "win-x64",
-        "win_x64",
-        "win-arm64",
-        "-win.",
-        "-win-",
-        "_win.",
-        "_win_",
-        ".exe",
-    ];
-    let mac_tokens = ["macos", "mac-os", "osx", "darwin", ".dmg", ".pkg"];
+    // Whole words, because `charm` contains `arm` and `darwin` contains `win`.
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).collect();
+    let word = |tokens: &[&str]| words.iter().any(|word| tokens.contains(word));
     let other_tokens = [
         "freebsd",
         "openbsd",
@@ -401,64 +397,55 @@ fn asset_score(name: &str, os: &str, arch: &str) -> i32 {
         "illumos",
         "android",
     ];
-    if has_any(&lower, &other_tokens) {
+    let other_processors = ["riscv", "ppc64", "powerpc", "s390x", "mips", "loong"];
+    if has_any(&lower, &other_tokens) || has_any(&lower, &other_processors) {
         return -1000;
     }
-    let mentions_linux = has_any(&lower, &linux_tokens);
-    let mentions_windows = has_any(&lower, &windows_tokens);
-    let mentions_mac = has_any(&lower, &mac_tokens);
-    match target_os {
-        "linux" => {
-            if mentions_linux {
-                score += 25;
-            }
-            if mentions_windows || mentions_mac {
-                score -= 90;
-            }
-        }
-        "windows" => {
-            if mentions_windows {
-                score += 25;
-            }
-            if mentions_linux || mentions_mac {
-                score -= 90;
-            }
-        }
-        _ => {
-            if mentions_mac {
-                score += 25;
-            }
-            if mentions_linux || mentions_windows {
-                score -= 90;
-            }
-        }
+    let mentions_linux = has_any(&lower, &["linux", "ubuntu", "appimage"]);
+    let mentions_windows =
+        has_any(&lower, &["windows", "win64", "win32", ".exe"]) || word(&["win"]);
+    let mentions_mac =
+        has_any(&lower, &["macos", "osx", "darwin", ".dmg", ".pkg"]) || word(&["mac"]);
+    let (own, foreign) = match target_os {
+        "linux" => (mentions_linux, mentions_windows || mentions_mac),
+        "windows" => (mentions_windows, mentions_linux || mentions_mac),
+        _ => (mentions_mac, mentions_linux || mentions_windows),
+    };
+    if own {
+        score += 25;
+    }
+    if foreign {
+        score -= 90;
     }
 
-    let x64_tokens = ["x86_64", "x86-64", "amd64", "x64"];
-    let arm_tokens = ["arm64", "aarch64", "armv7", "armhf", "arm-"];
-    let x86_tokens = ["i386", "i686", "ia32", "32bit", "x86."];
-    let mentions_x64 = has_any(&lower, &x64_tokens);
-    let mentions_arm = has_any(&lower, &arm_tokens);
-    let mentions_x86 = has_any(&lower, &x86_tokens)
+    let mentions_x64 = has_any(
+        &lower,
+        &["x86_64", "x86-64", "amd64", "x64", "linux64", "win64"],
+    );
+    let mentions_arm64 = has_any(&lower, &["arm64", "aarch64", "armv8"]);
+    let mentions_arm32 = word(&[
+        "arm", "arm5", "arm6", "arm7", "armv5", "armv6", "armv6l", "armv7", "armv7l", "armhf",
+        "armel",
+    ]);
+    let mentions_x86 = has_any(&lower, &["i386", "i686", "ia32", "32bit", "linux32"])
+        || word(&["386"])
         || (lower.contains("x86") && !lower.contains("x86_64") && !lower.contains("x86-64"));
-    match target_arch {
-        "x86_64" => {
-            if mentions_x64 {
-                score += 14;
-            }
-            if mentions_arm || mentions_x86 {
-                score -= 90;
-            }
-        }
-        "arm64" => {
-            if mentions_arm {
-                score += 14;
-            }
-            if mentions_x64 || mentions_x86 {
-                score -= 90;
-            }
-        }
-        _ => {}
+    let (own, foreign) = match target_arch {
+        "x86_64" => (
+            mentions_x64,
+            mentions_arm64 || mentions_arm32 || mentions_x86,
+        ),
+        "arm64" => (
+            mentions_arm64,
+            mentions_arm32 || mentions_x64 || mentions_x86,
+        ),
+        _ => (false, false),
+    };
+    if own {
+        score += 14;
+    }
+    if foreign {
+        score -= 90;
     }
 
     if lower.contains("portable") {
@@ -620,7 +607,8 @@ pub(crate) fn update_client() -> Client {
     Client::builder()
         .user_agent(USER_AGENT)
         .connect_timeout(std::time::Duration::from_secs(15))
-        .timeout(std::time::Duration::from_secs(600))
+        // For each read, not for the whole download, so this only ends a dead connection.
+        .timeout(std::time::Duration::from_secs(60))
         .redirect(Policy::custom(|attempt| {
             if attempt.previous().len() >= 10 {
                 attempt.error("too many redirects")
@@ -636,13 +624,13 @@ pub(crate) fn update_client() -> Client {
 }
 
 fn github_releases(client: &Client, repo: &str) -> Result<Vec<GithubRelease>> {
-    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=30");
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let mut request = client
         .get(&url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28");
     // Anonymous requests are limited to 60 per hour.
-    if let Ok(token) = std::env::var("GITHUB_TOKEN") {
+    if let Some(token) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
         request = request.bearer_auth(token);
     }
     let response = request.send()?;
@@ -669,14 +657,11 @@ fn resolve_github(
         .filter(|release| prerelease || !release.prerelease)
         .collect();
     if eligible.is_empty() {
-        return Err(Error::msg(format!(
-            "No published releases found for {repo}{}",
-            if prerelease {
-                ""
-            } else {
-                " (prereleases are ignored)"
-            }
-        )));
+        return Err(Error::msg(if prerelease {
+            format!("No published releases found for {repo}")
+        } else {
+            format!("No published releases found for {repo} (prereleases are ignored)")
+        }));
     }
     eligible
         .sort_by(|a, b| compare_versions(&clean_version(&b.tag_name), &clean_version(&a.tag_name)));
@@ -862,9 +847,7 @@ fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn parse_checksum(text: &str, asset_name: &str) -> Option<String> {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let first = lines.next()?;
-    for line in std::iter::once(first).chain(lines) {
+    for line in text.lines() {
         let mut parts = line.split_whitespace();
         let Some(hash) = parts.next() else { continue };
         let hash = hash.trim_start_matches('\\').to_lowercase();
@@ -906,14 +889,14 @@ fn extract_archive(archive: &Path, asset_name: &str, extract_dir: &Path) -> Resu
     let file = File::open(archive)?;
     match asset_kind(asset_name) {
         AssetKind::Zip => zip::ZipArchive::new(file)?.extract(extract_dir)?,
-        AssetKind::TarGz => tar::Archive::new(GzDecoder::new(file)).unpack(extract_dir)?,
+        AssetKind::TarGz => tar::Archive::new(MultiGzDecoder::new(file)).unpack(extract_dir)?,
         AssetKind::TarXz => {
             tar::Archive::new(liblzma::read::XzDecoder::new_multi_decoder(file)).unpack(extract_dir)?
         }
         AssetKind::Tar => tar::Archive::new(file).unpack(extract_dir)?,
         AssetKind::RawAppImage | AssetKind::RawExe => {
             let target = extract_dir.join(asset_name);
-            fs::copy(archive, &target)?;
+            fs::rename(archive, &target)?;
             make_executable(&target)?;
         }
         AssetKind::Other => {
@@ -1181,20 +1164,22 @@ impl Fetcher {
     }
 }
 
+/// A link may point anywhere, and the chosen executable gets its permissions changed.
+pub(crate) fn is_own_file(content: &Path, rel: &str) -> bool {
+    content.join(rel).is_file() && stays_inside(content, &content.join(rel))
+}
+
 /// Picks the launchable file in new content, preferring the one used before.
 pub(crate) fn pick_executable(
     content: &Path,
     app_name: &str,
     previous: Option<&str>,
 ) -> Result<String> {
-    // A link may point anywhere, and the chosen file is made executable.
-    let usable =
-        |rel: &str| content.join(rel).is_file() && stays_inside(content, &content.join(rel));
-    if let Some(previous) = previous.filter(|rel| usable(rel)) {
+    if let Some(previous) = previous.filter(|rel| is_own_file(content, rel)) {
         return Ok(previous.to_string());
     }
     let mut found = list_executables(content, app_name);
-    found.retain(|exe| usable(&exe.path));
+    found.retain(|exe| is_own_file(content, &exe.path));
     let old_name = previous.and_then(|rel| rel.rsplit('/').next());
     found
         .iter()
@@ -1208,7 +1193,7 @@ pub(crate) fn pick_executable(
 pub(crate) fn record_shipped(content: &Path) -> Result<()> {
     // Releases have no say in this folder. It could even be a link to another app's.
     remove_path(&content.join(".contained"))?;
-    write_json(&content.join(SHIPPED), &list_files(content))
+    write_json(&content.join(SHIPPED), &list_files(content)?)
 }
 
 /// Brings user files from the installed folder into the new release: every data path,
@@ -1237,7 +1222,7 @@ pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Resu
         }
     }
     let shipped: Option<HashSet<String>> = read_json(&old.join(SHIPPED))?;
-    for rel in list_files(old) {
+    for rel in list_files(old)? {
         let release = fs::symlink_metadata(new.join(&rel));
         let keep = match &shipped {
             Some(shipped) if shipped.contains(&rel) => false,
@@ -1259,8 +1244,9 @@ pub(crate) fn carry_over(manifest: &AppManifest, old: &Path, new: &Path) -> Resu
 }
 
 /// Cleans up after a crash: drops partial downloads and restores an app caught mid-swap.
+/// What cannot be removed, such as a file in use, waits for the next start.
 pub(crate) fn recover(library: &Path) -> Result<()> {
-    remove_path(&library.join(STAGING))?;
+    let _ = remove_path(&library.join(STAGING));
     for entry in fs::read_dir(library)?.filter_map(|e| e.ok()) {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some((_, id)) = name
@@ -1270,7 +1256,7 @@ pub(crate) fn recover(library: &Path) -> Result<()> {
             continue;
         };
         if library.join(id).exists() {
-            remove_path(&entry.path())?;
+            let _ = remove_path(&entry.path());
         } else {
             fs::rename(entry.path(), library.join(id))?;
         }
@@ -1377,6 +1363,7 @@ mod tests {
         assert!(require_secure("http://127.0.0.1:80/a").is_ok());
         assert!(require_secure("http://example.test/a").is_err());
         assert!(require_secure("http://localhost:80@example.test/a").is_err());
+        assert!(require_secure("http://127.0.0.1.example.test/a").is_err());
 
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", server.local_addr().unwrap());
@@ -1479,14 +1466,6 @@ mod tests {
     }
 
     #[test]
-    fn plain_http_is_local_only() {
-        assert!(require_secure("https://example.test/a").is_ok());
-        assert!(require_secure("http://127.0.0.1:80/a").is_ok());
-        assert!(require_secure("http://example.test/a").is_err());
-        assert!(require_secure("http://127.0.0.1.example.test/a").is_err());
-    }
-
-    #[test]
     fn parses_checksum_lines() {
         let sums =
             "a".repeat(64) + "  App-1.0-linux.zip\n" + &"b".repeat(64) + " *App-1.0-win.zip\n";
@@ -1499,5 +1478,129 @@ mod tests {
             Some("b".repeat(64))
         );
         assert_eq!(parse_checksum(&sums, "other.zip"), None);
+    }
+
+    fn chosen(names: &[&str], os: &str, arch: &str) -> Option<String> {
+        let asset = |name: &&str| GithubAsset {
+            name: name.to_string(),
+            browser_download_url: String::new(),
+            size: 0,
+            digest: None,
+        };
+        let assets: Vec<GithubAsset> = names.iter().map(asset).collect();
+        select_asset(&assets, "1.0", None, os, arch).map(|asset| asset.name.clone())
+    }
+
+    #[test]
+    fn never_picks_another_processor_or_system() {
+        for (expected, os, names) in [
+            (
+                "t-linux64.tar.gz",
+                "linux",
+                ["t-linux-riscv64.tar.gz", "t-linux64.tar.gz"],
+            ),
+            (
+                "t-linux.tar.gz",
+                "linux",
+                ["t-linux-arm.tar.gz", "t-linux.tar.gz"],
+            ),
+            ("t_linux.zip", "linux", ["t_linux_armv6.zip", "t_linux.zip"]),
+            ("t-win64.zip", "windows", ["t-win32.zip", "t-win64.zip"]),
+            (
+                "t-win-x64.zip",
+                "windows",
+                ["t-win-ia32.zip", "t-win-x64.zip"],
+            ),
+            (
+                "t-win32-x64.zip",
+                "windows",
+                ["t-win32-arm64.zip", "t-win32-x64.zip"],
+            ),
+            // The app's own name is not a processor.
+            (
+                "charm-1.0-linux.zip",
+                "linux",
+                ["charm-1.0-linux.zip", "charm-1.0-win.zip"],
+            ),
+        ] {
+            assert_eq!(chosen(&names, os, "x86_64").as_deref(), Some(expected));
+        }
+        assert_eq!(chosen(&["App-1.0-mac.zip"], "linux", "x86_64"), None);
+        assert_eq!(chosen(&["App-1.0-mac.zip"], "windows", "x86_64"), None);
+        assert_eq!(chosen(&["t-linux-mipsle.zip"], "linux", "x86_64"), None);
+        let arm = chosen(
+            &["t-linux-armv7.zip", "t-linux-arm64.zip"],
+            "linux",
+            "aarch64",
+        );
+        assert_eq!(arm.as_deref(), Some("t-linux-arm64.zip"));
+    }
+
+    #[test]
+    fn prerelease_numbers_count_as_numbers() {
+        assert!(is_newer("1.2.0-rc10", "1.2.0-rc9"));
+        assert!(is_newer("1.2.0-beta2", "1.2.0-beta"));
+        assert!(is_newer("1.2.0-rc1", "1.2.0-beta10"));
+        assert!(is_newer("1.2.0-beta-10", "1.2.0-beta-9"));
+        assert!(!is_newer("1.2.0-rc.1", "1.2.0-rc.1"));
+    }
+
+    #[test]
+    fn reads_every_part_of_a_gzip_file() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut ends = Vec::new();
+        for name in ["one", "two"] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_mode(0o644);
+            tar.append_data(&mut header, name, &b"x"[..]).unwrap();
+            ends.push(tar.get_ref().len());
+        }
+        let bytes = tar.into_inner().unwrap();
+        let archive = tmp.path().join("a.tar.gz");
+        let mut file = File::create(&archive).unwrap();
+        for part in [&bytes[..ends[0]], &bytes[ends[0]..]] {
+            let mut gz = flate2::write::GzEncoder::new(&mut file, flate2::Compression::fast());
+            gz.write_all(part).unwrap();
+            gz.finish().unwrap();
+        }
+        let out = tmp.path().join("out");
+        extract_archive(&archive, "a.tar.gz", &out).unwrap();
+        assert!(out.join("one").is_file() && out.join("two").is_file());
+    }
+
+    /// The zip library used to create such links, change permissions through them, and trust the
+    /// size a file claims to have.
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_cannot_reach_outside_through_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let options = zip::write::SimpleFileOptions::default();
+        let extract = |name: &str, links: &[(&str, &str)]| {
+            let archive = tmp.path().join(name);
+            let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+            zip.start_file("lib/real.so", options).unwrap();
+            zip.write_all(b"x").unwrap();
+            for (link, target) in links {
+                zip.add_symlink(*link, *target, options).unwrap();
+            }
+            zip.finish().unwrap();
+            let out = tmp.path().join(format!("{name}-out"));
+            (extract_archive(&archive, name, &out), out)
+        };
+        let (result, out) = extract("good.zip", &[("lib/link.so", "real.so")]);
+        result.unwrap();
+        assert_eq!(fs::read(out.join("lib/link.so")).unwrap(), b"x");
+
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, "private").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let (result, out) = extract("bad.zip", &[("lib/link.so", "../../secret")]);
+        assert!(result.is_err());
+        assert!(fs::read(out.join("lib/link.so")).is_err());
+        let mode = fs::metadata(&secret).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }

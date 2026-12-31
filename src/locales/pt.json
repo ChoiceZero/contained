@@ -316,6 +316,7 @@
     "No public repository found at {0}": "Nenhum repositório público encontrado em {0}",
     "GitHub's hourly request limit is reached. Try again later.": "O limite de solicitações por hora do GitHub foi atingido. Tente mais tarde.",
     "GitHub returned an error ({0})": "O GitHub retornou um erro ({0})",
+    "No published releases found for {0} (prereleases are ignored)": "Nenhuma versão publicada de {0} (sem contar as de pré-lançamento)",
     "No published releases found for {0}": "Nenhuma versão publicada encontrada para {0}",
     "Manifest request returned {0}": "A solicitação do manifesto retornou {0}",
     "Manifest is missing a version": "Falta a versão no manifesto",
@@ -354,6 +355,12 @@
     "The release has a folder where you have the file '{0}'. Move the file first.": "A versão tem uma pasta onde você tem o arquivo “{0}”. Mova o arquivo primeiro.",
     "Contained is already open": "O Contained já está aberto",
     "The library folder is not available. Connect its drive or choose another folder first.": "A pasta da biblioteca não está disponível. Conecte a unidade ou escolha outra pasta primeiro.",
-    "The executable is a link to a file outside the app folder": "O executável é um link para um arquivo fora da pasta do app"
+    "The executable is a link to a file outside the app folder": "O executável é um link para um arquivo fora da pasta do app",
+    "Path must be relative to the app folder": "O caminho deve ser relativo à pasta do app",
+    "Path must not contain '..'": "O caminho não pode conter “..”",
+    "Path cannot point at the app folder itself": "O caminho não pode ser a própria pasta do app",
+    "The .contained folder is reserved for Contained metadata": "A pasta .contained é reservada para os dados do Contained",
+    "Could not read {0}: {1}": "Não foi possível ler {0}: {1}",
+    "Cannot copy {0}: it is a link to another folder": "Não é possível copiar {0}: é um link para outra pasta"
   }
 }
